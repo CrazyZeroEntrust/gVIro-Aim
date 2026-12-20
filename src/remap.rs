@@ -16,10 +16,17 @@
 //! foot.btn16 = X
 //! shift+foot.btn18 = RS        # while `shift` is held, on foot
 //! any.touch0 = RS              # left/first touchpad touched -> RS, always
+//! any.btn20 = NONE             # hide the touchpad click (SDL button 20 = View) from the game
+//! foot.btn20 = NONE+Y          # ...and make it press Y while on foot
 //! ```
 //!
-//! Rules are additive: they OR into the real controller state and never
-//! remove real presses. A rule without `shift+` applies only while the shift
+//! VODKA reads pads through SDL3 on its own thread, so `sdl.rs` hooks
+//! `SDL_GetGamepadButton` / `SDL_GetGamepadAxis` and answers VODKA's reads
+//! through [`sdl_button`] / [`sdl_axis`]. The `XInputGetState` path ([`apply`])
+//! stays for setups where the game really reads XInput.
+//!
+//! Rules are additive: they OR into the real controller state. A `NONE`
+//! target additionally hides the source button from the title (see below). A rule without `shift+` applies only while the shift
 //! button is NOT held, so the shift button works like a Steam Input mode shift.
 
 use std::path::Path;
@@ -89,6 +96,16 @@ struct Rule {
     shifted: bool,
     source: Source,
     target: Target,
+    /// `NONE`: hide the source button from the title while the rule applies.
+    suppress: bool,
+}
+
+/// What the rules do right now.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Eval {
+    pub target: Target,
+    /// Bit n = SDL button n is hidden from the title.
+    pub suppress_sdl: u32,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -127,10 +144,12 @@ fn parse_source(raw: &str) -> Option<Source> {
     None
 }
 
-fn parse_target(raw: &str) -> Option<Target> {
+fn parse_target(raw: &str) -> Option<(Target, bool)> {
     let mut t = Target::default();
+    let mut suppress = false;
     for part in raw.split('+') {
         match part.trim().to_ascii_uppercase().as_str() {
+            "NONE" | "OFF" => suppress = true,
             "UP" => t.buttons |= XI_UP,
             "DOWN" => t.buttons |= XI_DOWN,
             "LEFT" => t.buttons |= XI_LEFT,
@@ -150,7 +169,7 @@ fn parse_target(raw: &str) -> Option<Target> {
             _ => return None,
         }
     }
-    (t != Target::default()).then_some(t)
+    (t != Target::default() || suppress).then_some((t, suppress))
 }
 
 /// Parses `GyroRemap.ini`. Returns the config and one warning per bad line.
@@ -193,11 +212,15 @@ pub fn parse(text: &str) -> (RemapConfig, Vec<String>) {
                 continue;
             }
         };
-        let (Some(source), Some(target)) = (parse_source(src), parse_target(val)) else {
+        let (Some(source), Some((target, suppress))) = (parse_source(src), parse_target(val)) else {
             warnings.push(format!("line {}: bad source '{src}' or target '{val}'", n + 1));
             continue;
         };
-        cfg.rules.push(Rule { ctx, shifted, source, target });
+        if suppress && !matches!(source, Source::Btn(_)) {
+            warnings.push(format!("line {}: NONE only works on btnN sources", n + 1));
+            continue;
+        }
+        cfg.rules.push(Rule { ctx, shifted, source, target, suppress });
     }
     (cfg, warnings)
 }
@@ -209,20 +232,28 @@ fn pressed(source: Source, buttons: u32, touch: u32) -> bool {
     }
 }
 
-/// Pure core: returns the extra Xbox inputs to OR in. Any `Menu` rule only
-/// fires in `Ctx::Menu`; `foot` / `driving` never fire while a menu is open.
-pub fn evaluate(cfg: &RemapConfig, ctx: Ctx, sdl_buttons: u32, sdl_touch: u32) -> Target {
+/// Pure core: the extra Xbox inputs to OR in, plus the SDL buttons to hide.
+/// `foot` / `driving` rules never fire while a menu is open. A suppress
+/// (`NONE`) rule applies whenever its context and shift layer are active,
+/// whether or not the button is held.
+pub fn evaluate(cfg: &RemapConfig, ctx: Ctx, sdl_buttons: u32, sdl_touch: u32) -> Eval {
     let shift_held = cfg.shift.is_some_and(|s| pressed(s, sdl_buttons, sdl_touch));
-    let mut out = Target::default();
+    let mut out = Eval::default();
     for rule in &cfg.rules {
         let ctx_ok = match rule.ctx {
             CtxMatch::Any => true,
             CtxMatch::Only(c) => c == ctx,
         };
-        if ctx_ok && rule.shifted == shift_held && pressed(rule.source, sdl_buttons, sdl_touch) {
-            out.buttons |= rule.target.buttons;
-            out.lt |= rule.target.lt;
-            out.rt |= rule.target.rt;
+        if !ctx_ok || rule.shifted != shift_held {
+            continue;
+        }
+        if rule.suppress && let Source::Btn(n) = rule.source {
+            out.suppress_sdl |= 1u32 << n;
+        }
+        if pressed(rule.source, sdl_buttons, sdl_touch) {
+            out.target.buttons |= rule.target.buttons;
+            out.target.lt |= rule.target.lt;
+            out.target.rt |= rule.target.rt;
         }
     }
     out
@@ -264,7 +295,8 @@ pub fn apply(buttons: &mut u16, lt: &mut u8, rt: &mut u8, driving: bool, blocked
         context(driving, blocked),
         SDL_BUTTONS.load(Ordering::Acquire),
         SDL_TOUCH.load(Ordering::Acquire),
-    );
+    )
+    .target;
     if t == Target::default() {
         return false;
     }
@@ -276,6 +308,67 @@ pub fn apply(buttons: &mut u16, lt: &mut u8, rt: &mut u8, driving: bool, blocked
         *rt = 255;
     }
     true
+}
+
+/// `SDL_GamepadButton` index -> the Xbox bit VODKA gives the title for it.
+const SDL_BUTTON_TO_XI: [(i32, u16); 14] = [
+    (0, XI_A),
+    (1, XI_B),
+    (2, XI_X),
+    (3, XI_Y),
+    (4, XI_BACK),
+    (6, XI_START),
+    (7, XI_LS),
+    (8, XI_RS),
+    (9, XI_LB),
+    (10, XI_RB),
+    (11, XI_UP),
+    (12, XI_DOWN),
+    (13, XI_LEFT),
+    (14, XI_RIGHT),
+];
+
+fn current_eval(driving: bool, blocked: bool) -> Option<Eval> {
+    let cfg = CONFIG.read().unwrap_or_else(|e| e.into_inner());
+    (!cfg.is_empty()).then(|| {
+        evaluate(
+            &cfg,
+            context(driving, blocked),
+            SDL_BUTTONS.load(Ordering::Acquire),
+            SDL_TOUCH.load(Ordering::Acquire),
+        )
+    })
+}
+
+/// Answer for the title's `SDL_GetGamepadButton(pad, button)`: injected
+/// presses win, then hidden buttons, else the real state.
+pub fn sdl_button(button: i32, real: bool, driving: bool, blocked: bool) -> bool {
+    let Some(ev) = current_eval(driving, blocked) else {
+        return real;
+    };
+    if let Some(&(_, xi)) = SDL_BUTTON_TO_XI.iter().find(|(b, _)| *b == button)
+        && ev.target.buttons & xi != 0
+    {
+        return true;
+    }
+    if (0..32).contains(&button) && ev.suppress_sdl & (1u32 << button) != 0 {
+        return false;
+    }
+    real
+}
+
+/// Answer for the title's `SDL_GetGamepadAxis(pad, axis)` (4 = LT, 5 = RT).
+pub fn sdl_axis(axis: i32, real: i16, driving: bool, blocked: bool) -> i16 {
+    if axis != 4 && axis != 5 {
+        return real;
+    }
+    let Some(ev) = current_eval(driving, blocked) else {
+        return real;
+    };
+    if (axis == 4 && ev.target.lt) || (axis == 5 && ev.target.rt) {
+        return i16::MAX;
+    }
+    real
 }
 
 /// Human-readable list of pressed bit indexes, for the probe log.
@@ -312,9 +405,9 @@ nope.btn1 = A
     fn same_button_does_different_things_per_context() {
         let (cfg, _) = parse(INI);
         let grip = 1 << 16;
-        assert_eq!(evaluate(&cfg, Ctx::Foot, grip, 0).buttons, XI_X);
-        assert_eq!(evaluate(&cfg, Ctx::Driving, grip, 0).buttons, XI_LB);
-        assert_eq!(evaluate(&cfg, Ctx::Menu, grip, 0), Target::default());
+        assert_eq!(evaluate(&cfg, Ctx::Foot, grip, 0).target.buttons, XI_X);
+        assert_eq!(evaluate(&cfg, Ctx::Driving, grip, 0).target.buttons, XI_LB);
+        assert_eq!(evaluate(&cfg, Ctx::Menu, grip, 0), Eval::default());
     }
 
     #[test]
@@ -322,16 +415,16 @@ nope.btn1 = A
         let (cfg, _) = parse(INI);
         let both = (1 << 16) | (1 << 19);
         // With shift held only the shifted rule fires, not the plain foot rule.
-        assert_eq!(evaluate(&cfg, Ctx::Foot, both, 0).buttons, XI_RS);
+        assert_eq!(evaluate(&cfg, Ctx::Foot, both, 0).target.buttons, XI_RS);
         // Shift held but no shifted rule for driving: nothing fires.
-        assert_eq!(evaluate(&cfg, Ctx::Driving, both, 0), Target::default());
+        assert_eq!(evaluate(&cfg, Ctx::Driving, both, 0), Eval::default());
     }
 
     #[test]
     fn touch_sources_and_triggers_work_in_any_context() {
         let (cfg, _) = parse(INI);
         for ctx in [Ctx::Foot, Ctx::Driving, Ctx::Menu] {
-            let t = evaluate(&cfg, ctx, 0, 1);
+            let t = evaluate(&cfg, ctx, 0, 1).target;
             assert_eq!(t, Target { buttons: XI_A, lt: true, rt: false });
         }
     }
@@ -344,9 +437,43 @@ nope.btn1 = A
     }
 
     #[test]
-    fn apply_is_noop_without_rules() {
-        let (mut b, mut lt, mut rt) = (0u16, 0u8, 0u8);
-        assert!(!apply(&mut b, &mut lt, &mut rt, false, false));
-        assert_eq!((b, lt, rt), (0, 0, 0));
+    fn none_hides_the_source_and_can_also_remap_it() {
+        let (cfg, warns) = parse("any.btn20 = NONE\nfoot.btn21 = NONE+Y\nfoot.touch0 = NONE\n");
+        assert_eq!(warns.len(), 1, "{warns:?}"); // NONE on a touch source
+        // Hidden even though the button is not held; Y only when btn21 is held.
+        let idle = evaluate(&cfg, Ctx::Foot, 0, 0);
+        assert_eq!(idle.suppress_sdl, (1 << 20) | (1 << 21));
+        assert_eq!(idle.target, Target::default());
+        let held = evaluate(&cfg, Ctx::Foot, 1 << 21, 0);
+        assert_eq!(held.target.buttons, XI_Y);
+        // Driving: only the `any` rule hides btn20; btn21 is untouched.
+        assert_eq!(evaluate(&cfg, Ctx::Driving, 0, 0).suppress_sdl, 1 << 20);
     }
+
+    #[test]
+    fn sdl_answers_and_xinput_apply_use_the_global_rules() {
+        // This is the only test that touches the global config and SDL state.
+        let (mut b, mut lt, mut rt) = (0u16, 0u8, 0u8);
+        assert!(!apply(&mut b, &mut lt, &mut rt, false, false), "no rules -> no-op");
+        assert_eq!((b, lt, rt), (0, 0, 0));
+        let (cfg, _) = parse("foot.btn16 = A+LT\nany.btn20 = NONE\n");
+        *CONFIG.write().unwrap() = cfg;
+        publish_sdl(1 << 16, 0);
+        // A injected, real state of other buttons untouched.
+        assert!(sdl_button(0, false, false, false));
+        assert!(!sdl_button(1, false, false, false));
+        assert!(sdl_button(1, true, false, false));
+        // Touchpad click (20) hidden even when really pressed.
+        assert!(!sdl_button(20, true, false, false));
+        // LT forced down on foot, not while driving.
+        assert_eq!(sdl_axis(4, 0, false, false), i16::MAX);
+        assert_eq!(sdl_axis(4, 123, true, false), 123);
+        assert_eq!(sdl_axis(5, 7, false, false), 7);
+        // The XInput path sees the same rule.
+        assert!(apply(&mut b, &mut lt, &mut rt, false, false));
+        assert_eq!((b, lt), (XI_A, 255));
+        *CONFIG.write().unwrap() = RemapConfig::default();
+        publish_sdl(0, 0);
+    }
+
 }

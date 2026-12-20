@@ -4,7 +4,12 @@
 //! Skips Sony VID `0x054C` because `hid.rs` handles DualShock 4 & DualSense
 //! directly at native HID report rates.
 
+use std::cell::Cell;
 use std::ffi::{CStr, c_char, c_void};
+use std::sync::Once;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use minhook::MinHook;
 use std::sync::{LazyLock, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -40,6 +45,62 @@ const SDL_MENU_BUTTONS: [(i32, u32); 10] = [
     (13, input::LEFT),  // DPAD_LEFT
     (14, input::RIGHT), // DPAD_RIGHT
 ];
+
+// ---- Answering VODKA's own SDL reads ------------------------------------
+//
+// VODKA reads pads through SDL3 on its own thread and feeds the title from
+// that snapshot, so the remap layer hooks the two getters it uses. This
+// module's own poll thread must see the real state (it decides what the rules
+// do), so it marks itself and the detours pass its reads straight through.
+
+thread_local! {
+    static OWN_THREAD: Cell<bool> = const { Cell::new(false) };
+}
+static ORIG_GET_BUTTON: AtomicUsize = AtomicUsize::new(0);
+static ORIG_GET_AXIS: AtomicUsize = AtomicUsize::new(0);
+static HOOKS: Once = Once::new();
+
+type GetButtonFn = unsafe extern "C" fn(*mut c_void, i32) -> bool;
+type GetAxisFn = unsafe extern "C" fn(*mut c_void, i32) -> i16;
+
+unsafe extern "C" fn get_button_detour(pad: *mut c_void, button: i32) -> bool {
+    let orig: GetButtonFn = unsafe { std::mem::transmute(ORIG_GET_BUTTON.load(Ordering::Acquire)) };
+    let real = unsafe { orig(pad, button) };
+    if OWN_THREAD.with(Cell::get) {
+        return real;
+    }
+    remap::sdl_button(button, real, crate::gyro::driving_seat(), crate::gyro::world_paused())
+}
+
+unsafe extern "C" fn get_axis_detour(pad: *mut c_void, axis: i32) -> i16 {
+    let orig: GetAxisFn = unsafe { std::mem::transmute(ORIG_GET_AXIS.load(Ordering::Acquire)) };
+    let real = unsafe { orig(pad, axis) };
+    if OWN_THREAD.with(Cell::get) {
+        return real;
+    }
+    remap::sdl_axis(axis, real, crate::gyro::driving_seat(), crate::gyro::world_paused())
+}
+
+fn install_input_hooks(api: &SdlApi) {
+    HOOKS.call_once(|| unsafe {
+        let targets = [
+            (api.get_button as *mut c_void, get_button_detour as *const () as *mut c_void, &ORIG_GET_BUTTON, "SDL_GetGamepadButton"),
+            (api.get_axis as *mut c_void, get_axis_detour as *const () as *mut c_void, &ORIG_GET_AXIS, "SDL_GetGamepadAxis"),
+        ];
+        for (target, detour, slot, name) in targets {
+            match MinHook::create_hook(target, detour) {
+                Ok(orig) => {
+                    slot.store(orig as usize, Ordering::Release);
+                    match MinHook::enable_hook(target) {
+                        Ok(()) => tracing::info!("GyroAim hooked {name} (remap layer for VODKA's SDL reads)"),
+                        Err(err) => tracing::warn!(?err, "GyroAim failed to enable {name} hook"),
+                    }
+                }
+                Err(err) => tracing::warn!(?err, "GyroAim failed to hook {name}"),
+            }
+        }
+    });
+}
 
 struct SdlApi {
     init_sub_system: unsafe extern "C" fn(u32) -> bool,
@@ -93,6 +154,9 @@ pub fn start() {
                 tracing::debug!("SDL3.dll not loaded in process; SDL motion reader idle");
                 return;
             };
+            // This thread must see real pad state: the detours skip it.
+            OWN_THREAD.with(|f| f.set(true));
+            install_input_hooks(&api);
             unsafe {
                 let _ = (api.init_sub_system)(SDL_INIT_GAMEPAD);
             }

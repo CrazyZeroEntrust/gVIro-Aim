@@ -13,8 +13,14 @@
 #   menu    = pause, shop, modal, weapon wheel (anything GyroAim treats as blocked)
 # sources:  btn0..btn25 (SDL gamepad button index), touch0..touch7 (finger on touchpad N)
 # targets:  A B X Y LB RB LS RS LT RT UP DOWN LEFT RIGHT START BACK (join with +)
+#           NONE = hide the source button from the game while the rule applies
+#           (e.g. the Steam Controller trackpad clicks btn20 / btn21 are sent to
+#           the game as View/Back by VODKA; `any.btn20 = NONE` stops that).
 #
-# Rules only ADD inputs; real presses always pass through.
+# Rules ADD inputs on top of the real ones; only NONE hides anything.
+# VODKA feeds the game from SDL3, so these rules are applied by hooking SDL's
+# button / trigger reads; the grips (btn16-19) are never given to the game
+# otherwise.
 # `shift` makes one source a hold-to-shift layer: rules without `shift+` apply
 # only while it is NOT held, rules with `shift+` only while it IS held.
 
