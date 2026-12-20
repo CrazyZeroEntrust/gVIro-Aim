@@ -30,9 +30,9 @@
 //! button is NOT held, so the shift button works like a Steam Input mode shift.
 
 use std::path::Path;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{LazyLock, Mutex, RwLock};
-use std::time::SystemTime;
+use std::time::{Duration, Instant, SystemTime};
 
 pub const XI_UP: u16 = 0x0001;
 pub const XI_DOWN: u16 = 0x0002;
@@ -111,6 +111,8 @@ struct Rule {
     target: Target,
     /// `NONE`: hide the source button from the title while the rule applies.
     suppress: bool,
+    /// `tap:` prefix: press for `tap_ms` on each new press instead of while held.
+    tap: bool,
 }
 
 /// What the rules do right now.
@@ -159,6 +161,7 @@ pub struct RemapConfig {
     radio_hud: Option<u32>,
     probe_hud: bool,
     mouse: MouseCfg,
+    tap_ms: u32,
     shift: Option<Source>,
     rules: Vec<Rule>,
 }
@@ -269,6 +272,13 @@ pub fn parse(text: &str) -> (RemapConfig, Vec<String>) {
             }
             continue;
         }
+        if key == "tap_ms" {
+            match val.parse::<u32>().ok().filter(|v| (10..=1000).contains(v)) {
+                Some(v) => cfg.tap_ms = v,
+                None => warnings.push(format!("line {}: tap_ms must be 10 to 1000", n + 1)),
+            }
+            continue;
+        }
         if key == "mouse_invert_y" {
             cfg.mouse.invert_y = matches!(val.to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on");
             continue;
@@ -300,6 +310,10 @@ pub fn parse(text: &str) -> (RemapConfig, Vec<String>) {
                 continue;
             }
         };
+        let (tap, val) = match val.to_ascii_lowercase().strip_prefix("tap:") {
+            Some(_) => (true, val[4..].trim()),
+            None => (false, val),
+        };
         let (Some(source), Some((target, suppress))) = (parse_source(src), parse_target(val)) else {
             warnings.push(format!("line {}: bad source '{src}' or target '{val}'", n + 1));
             continue;
@@ -316,7 +330,11 @@ pub fn parse(text: &str) -> (RemapConfig, Vec<String>) {
             warnings.push(format!("line {}: NONE only works on btnN sources", n + 1));
             continue;
         }
-        cfg.rules.push(Rule { ctx, shifted, source, target, suppress });
+        if tap && (target.lstick || target.rstick || target.mouse || cfg.rules.len() >= 64) {
+            warnings.push(format!("line {}: tap: works on buttons and triggers only (and the first 64 rules)", n + 1));
+            continue;
+        }
+        cfg.rules.push(Rule { ctx, shifted, source, target, suppress, tap });
     }
     (cfg, warnings)
 }
@@ -357,7 +375,8 @@ pub fn evaluate_xy(
 ) -> Eval {
     let shift_held = cfg.shift.is_some_and(|s| pressed(s, sdl_buttons, sdl_touch));
     let mut out = Eval::default();
-    for rule in &cfg.rules {
+    let taps = TAP_ACTIVE.load(Ordering::Acquire);
+    for (idx, rule) in cfg.rules.iter().enumerate() {
         let ctx_ok = match rule.ctx {
             CtxMatch::Any => true,
             CtxMatch::Only(c) => c == ctx,
@@ -368,7 +387,8 @@ pub fn evaluate_xy(
         if rule.suppress && let Source::Btn(n) = rule.source {
             out.suppress_sdl |= 1u32 << n;
         }
-        if pressed(rule.source, sdl_buttons, sdl_touch) {
+        let on = if rule.tap { idx < 64 && taps & (1u64 << idx) != 0 } else { pressed(rule.source, sdl_buttons, sdl_touch) };
+        if on {
             out.target.buttons |= rule.target.buttons;
             out.target.lt |= rule.target.lt;
             out.target.rt |= rule.target.rt;
@@ -405,6 +425,8 @@ pub fn load(path: &Path) {
     }
     tracing::info!(rules = cfg.len(), path = %path.display(), "GyroAim loaded remap rules");
     *CONFIG.write().unwrap_or_else(|e| e.into_inner()) = cfg;
+    *TAPS.lock().unwrap_or_else(|e| e.into_inner()) = TapState { was: 0, until: [None; 64] };
+    TAP_ACTIVE.store(0, Ordering::Release);
     *LOADED_MTIME.write().unwrap_or_else(|e| e.into_inner()) = mtime;
 }
 
@@ -510,6 +532,55 @@ pub fn sdl_axis(axis: i32, real: i16, g: GameCtx) -> i16 {
     }
 }
 
+/// Bit i = tap rule i is inside its pulse right now.
+static TAP_ACTIVE: AtomicU64 = AtomicU64::new(0);
+
+struct TapState {
+    /// Was the rule's source down (and the rule applicable) last tick?
+    was: u64,
+    until: [Option<Instant>; 64],
+}
+
+static TAPS: LazyLock<Mutex<TapState>> = LazyLock::new(|| Mutex::new(TapState { was: 0, until: [None; 64] }));
+
+/// Pure core of `tap:` rules: starts a pulse on each new press, ends it after
+/// `tap_ms`. Returns the bitset of rules whose pulse is active at `now`.
+fn tap_update(
+    st: &mut TapState,
+    cfg: &RemapConfig,
+    ctx: Ctx,
+    buttons: u32,
+    touch: u32,
+    now: Instant,
+) -> u64 {
+    let shift_held = cfg.shift.is_some_and(|s| pressed(s, buttons, touch));
+    let dur = Duration::from_millis(u64::from(if cfg.tap_ms == 0 { 60 } else { cfg.tap_ms }));
+    let mut active = 0u64;
+    let mut now_down = 0u64;
+    for (i, r) in cfg.rules.iter().enumerate().take(64) {
+        if !r.tap {
+            continue;
+        }
+        let ctx_ok = match r.ctx {
+            CtxMatch::Any => true,
+            CtxMatch::Only(c) => c == ctx,
+        };
+        if ctx_ok && r.shifted == shift_held && pressed(r.source, buttons, touch) {
+            now_down |= 1u64 << i;
+            if st.was & (1u64 << i) == 0 {
+                st.until[i] = Some(now + dur);
+            }
+        }
+        if st.until[i].is_some_and(|u| now < u) {
+            active |= 1u64 << i;
+        } else {
+            st.until[i] = None;
+        }
+    }
+    st.was = now_down;
+    active
+}
+
 struct MouseState {
     prev: [Option<(f32, f32)>; MAX_TOUCHPADS as usize],
     frac: (f32, f32),
@@ -559,6 +630,17 @@ pub fn mouse_step(g: GameCtx) {
         return;
     }
     let touch = SDL_TOUCH.load(Ordering::Acquire);
+    TAP_ACTIVE.store(
+        tap_update(
+            &mut TAPS.lock().unwrap_or_else(|e| e.into_inner()),
+            &cfg,
+            context(g),
+            SDL_BUTTONS.load(Ordering::Acquire),
+            touch,
+            Instant::now(),
+        ),
+        Ordering::Release,
+    );
     let xy = *TOUCH_XY.lock().unwrap_or_else(|e| e.into_inner());
     let ev = evaluate_xy(&cfg, context(g), SDL_BUTTONS.load(Ordering::Acquire), touch, &xy);
     let (dx, dy) = mouse_delta(&mut MOUSE.lock().unwrap_or_else(|e| e.into_inner()), cfg.mouse, ev.mouse_pads, touch, &xy);
@@ -787,5 +869,25 @@ nope.btn1 = A
         assert_eq!(mouse_delta(&mut st, cfg.mouse, 0, 0, &xy), (0, 0));
         xy[1] = (0.9, 0.9);
         assert_eq!(mouse_delta(&mut st, cfg.mouse, 2, 2, &xy), (0, 0)); // new touch, no jump
+    }
+
+    #[test]
+    fn tap_pulses_once_per_press_and_hold_stays_held() {
+        let (cfg, warns) = parse("tap_ms = 50\nany.btn16 = tap:A\nany.btn17 = B\nany.touch1 = tap:MOUSE\n");
+        assert_eq!(warns.len(), 1, "{warns:?}"); // tap:MOUSE rejected
+        let mut st = TapState { was: 0, until: [None; 64] };
+        let t0 = Instant::now();
+        let at = |ms| t0 + Duration::from_millis(ms);
+        let grip = 1u32 << 16;
+        assert_eq!(tap_update(&mut st, &cfg, Ctx::Foot, 0, 0, at(0)), 0);
+        assert_eq!(tap_update(&mut st, &cfg, Ctx::Foot, grip, 0, at(10)), 1); // press -> pulse starts
+        assert_eq!(tap_update(&mut st, &cfg, Ctx::Foot, grip, 0, at(40)), 1); // still held, still inside pulse
+        assert_eq!(tap_update(&mut st, &cfg, Ctx::Foot, grip, 0, at(80)), 0); // held on: pulse over, no repeat
+        assert_eq!(tap_update(&mut st, &cfg, Ctx::Foot, 0, 0, at(90)), 0);
+        assert_eq!(tap_update(&mut st, &cfg, Ctx::Foot, grip, 0, at(100)), 1); // new press, new pulse
+        TAP_ACTIVE.store(1, Ordering::Release);
+        assert_eq!(evaluate(&cfg, Ctx::Foot, 0, 0).target.buttons, XI_A); // pulse outputs A even after release
+        assert_eq!(evaluate(&cfg, Ctx::Foot, 1 << 17, 0).target.buttons, XI_A | XI_B); // hold rule follows the real button
+        TAP_ACTIVE.store(0, Ordering::Release);
     }
 }

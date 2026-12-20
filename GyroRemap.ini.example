@@ -52,3 +52,10 @@
 # mouse_sensitivity = 1.0        # or mouse_sensitivity_x / mouse_sensitivity_y
 # mouse_invert_y = false
 # any.touch1 = MOUSE
+
+# Press vs hold. By default a rule is held: the game sees the target for as long
+# as you hold the source. Prefix the target with tap: and the game sees one short
+# press each time you push the source, however long you hold it.
+# tap_ms = 60
+# foot.btn16 = tap:Y
+# driving.btn17 = tap:LB+RB
