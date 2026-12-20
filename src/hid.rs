@@ -25,7 +25,7 @@ use windows_sys::Win32::Storage::FileSystem::{
 use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, GetOverlappedResultEx, OVERLAPPED};
 use windows_sys::Win32::System::Threading::CreateEventW;
 
-use crate::config::Settings;
+use crate::config::{self, Settings};
 use crate::gyro::{self, ImuCalibration, Motion, Sony, Tracker};
 use crate::steering;
 use crate::touchpad;
@@ -156,6 +156,7 @@ fn read_loop(
     mut tracker: Tracker,
     mut tilt: steering::Tilt,
 ) {
+    let mut last_rev = config::revision();
     let mut buf = vec![0u8; input_len];
     let event = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
     if !event.is_null() {
@@ -190,6 +191,13 @@ fn read_loop(
                 continue;
             }
             if let Some((l2, r3)) = parse_l2_r3(kind, report, bluetooth) {
+                let rev = config::revision();
+                if rev != last_rev {
+                    last_rev = rev;
+                    let latest = config::current();
+                    tracker.set_settings(latest);
+                    tilt.set_settings(latest);
+                }
                 let now = Instant::now();
                 let (touch, clicked) = touchpad::parse_report(kind, report, bluetooth);
                 let (motion, imu) = tracker.sample_sony_full(

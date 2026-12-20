@@ -11,6 +11,7 @@ pub mod game;
 pub mod gyro;
 pub mod hid;
 pub mod hook;
+pub mod menu;
 pub mod sdl;
 pub mod steering;
 pub mod touchpad;
@@ -65,11 +66,12 @@ fn init(module_raw: usize) {
         auto_calibrate = settings.auto_calibrate,
         touch_gate = settings.touch_gate,
         steering = settings.steering,
+        menu_key = %config::format_vk(settings.menu_vk),
         "{NAME} initialized"
     );
+    menu::start();
     if !settings.enabled {
-        tracing::info!("{NAME} disabled in {NAME}.ini / LARP_DS_GYRO");
-        return;
+        tracing::info!("{NAME} started disabled (press {} to enable live)", config::format_vk(settings.menu_vk));
     }
 
     match hook::wait_and_install() {
@@ -82,15 +84,14 @@ fn init(module_raw: usize) {
         }
     }
 
-    if settings.steering {
-        steering::install_xinput_hook();
-    }
+    steering::install_xinput_hook();
     hid::start(settings);
     sdl::start(settings);
 
     loop {
+        let cur = config::current();
         let (driving, blocked) = game::refresh_context();
-        steering::update_context(settings.steering, driving, blocked, std::time::Instant::now());
+        steering::update_context(cur.steering, driving, blocked, std::time::Instant::now());
         std::thread::sleep(Duration::from_millis(4));
     }
 }

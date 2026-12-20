@@ -83,7 +83,7 @@ pub fn camera_active() -> bool {
     let mut pid = 0u32;
     // SAFETY: queries foreground window into a local u32.
     unsafe { GetWindowThreadProcessId(GetForegroundWindow(), &mut pid) };
-    if pid != std::process::id() {
+    if pid != std::process::id() || crate::menu::is_open() {
         return false;
     }
     !world_blocked()

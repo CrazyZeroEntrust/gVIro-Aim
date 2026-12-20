@@ -437,6 +437,10 @@ impl Tracker {
         }
     }
 
+    pub fn set_settings(&mut self, settings: Settings) {
+        self.settings = settings;
+    }
+
     pub fn sample_sony(
         &mut self,
         pad: Sony,
@@ -664,7 +668,7 @@ impl Tracker {
         if !ctx.in_driving_seat {
             self.driving_toggle_on = false;
         }
-        if ctx.paused || (self.settings.touch_gate && !ctx.touched) {
+        if ctx.paused || !self.settings.enabled || (self.settings.touch_gate && !ctx.touched) {
             return false;
         }
         if ctx.in_driving_seat && ctx.steering_live {

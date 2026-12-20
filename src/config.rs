@@ -3,7 +3,12 @@
 //! optional `LARP_DS_GYRO_*` environment-variable overrides.
 
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{LazyLock, RwLock};
+
+pub const DEFAULT_MENU_KEY: &str = "F4";
+pub const DEFAULT_MENU_VK: u32 = 0x73; // VK_F4
 
 pub const DEFAULT_SMOOTHING_MS: f32 = 10.0;
 pub const DEFAULT_TIGHTENING_DPS: f32 = 3.0;
@@ -35,6 +40,40 @@ impl ActivationMode {
             _ => Self::L2Hold,
         }
     }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::L2Hold => "l2_hold",
+            Self::WeaponHeld => "weapon",
+            Self::L2OrWeapon => "l2_or_weapon",
+            Self::AlwaysOn => "always",
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::L2Hold => "Hold L2",
+            Self::WeaponHeld => "Weapon Held",
+            Self::L2OrWeapon => "L2 or Weapon",
+            Self::AlwaysOn => "Always On",
+        }
+    }
+
+    pub const fn cycle(self, dir: i32) -> Self {
+        const ALL: [ActivationMode; 4] = [
+            ActivationMode::L2Hold,
+            ActivationMode::WeaponHeld,
+            ActivationMode::L2OrWeapon,
+            ActivationMode::AlwaysOn,
+        ];
+        let idx = match self {
+            Self::L2Hold => 0,
+            Self::WeaponHeld => 1,
+            Self::L2OrWeapon => 2,
+            Self::AlwaysOn => 3,
+        };
+        ALL[(idx + dir.rem_euclid(4) as usize) % 4]
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -53,6 +92,32 @@ impl GyroSpace {
             _ => Self::Player,
         }
     }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Player => "player",
+            Self::World => "world",
+            Self::Local => "local",
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Player => "Player Space",
+            Self::World => "World Space",
+            Self::Local => "Local Pad",
+        }
+    }
+
+    pub const fn cycle(self, dir: i32) -> Self {
+        const ALL: [GyroSpace; 3] = [GyroSpace::Player, GyroSpace::World, GyroSpace::Local];
+        let idx = match self {
+            Self::Player => 0,
+            Self::World => 1,
+            Self::Local => 2,
+        };
+        ALL[(idx + dir.rem_euclid(3) as usize) % 3]
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -70,6 +135,32 @@ impl DrivingMode {
             "off" | "disabled" => Self::Off,
             _ => Self::R3Toggle,
         }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::R3Toggle => "r3_toggle",
+            Self::L2Hold => "l2_hold",
+            Self::Off => "off",
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::R3Toggle => "R3 Toggle",
+            Self::L2Hold => "L2 Hold",
+            Self::Off => "Off",
+        }
+    }
+
+    pub const fn cycle(self, dir: i32) -> Self {
+        const ALL: [DrivingMode; 3] = [DrivingMode::R3Toggle, DrivingMode::L2Hold, DrivingMode::Off];
+        let idx = match self {
+            Self::R3Toggle => 0,
+            Self::L2Hold => 1,
+            Self::Off => 2,
+        };
+        ALL[(idx + dir.rem_euclid(3) as usize) % 3]
     }
 }
 
@@ -95,6 +186,93 @@ pub struct Settings {
     pub steering_sensitivity: f32,
     pub steering_deadzone_deg: f32,
     pub steering_lock_deg: f32,
+    /// Virtual-key code to toggle the live settings menu (`None` = disabled). Default: `VK_F4` (`0x73`).
+    pub menu_vk: Option<u32>,
+}
+
+static LIVE_SETTINGS: LazyLock<RwLock<Settings>> = LazyLock::new(|| RwLock::new(Settings::default()));
+static SETTINGS_REV: AtomicU64 = AtomicU64::new(1);
+static INI_PATH: LazyLock<RwLock<Option<PathBuf>>> = LazyLock::new(RwLock::default);
+
+pub fn current() -> Settings {
+    *LIVE_SETTINGS.read().unwrap_or_else(|e| e.into_inner())
+}
+
+pub fn revision() -> u64 {
+    SETTINGS_REV.load(Ordering::Acquire)
+}
+
+pub fn set_live(settings: Settings) {
+    *LIVE_SETTINGS.write().unwrap_or_else(|e| e.into_inner()) = settings;
+    SETTINGS_REV.fetch_add(1, Ordering::Release);
+}
+
+pub fn update_and_save(settings: Settings) {
+    set_live(settings);
+    if let Some(path) = INI_PATH.read().unwrap_or_else(|e| e.into_inner()).clone()
+        && let Err(err) = settings.save(&path)
+    {
+        tracing::warn!(%err, path = %path.display(), "GyroAim failed to save INI");
+    }
+}
+
+pub fn reload_from_disk() -> Settings {
+    let path = INI_PATH.read().unwrap_or_else(|e| e.into_inner()).clone();
+    let next = match path {
+        Some(p) => Settings::load(&p),
+        None => current(),
+    };
+    set_live(next);
+    next
+}
+
+pub fn parse_vk(raw: &str) -> Option<u32> {
+    let s = raw.trim().to_ascii_uppercase();
+    if s.is_empty() || matches!(s.as_str(), "NONE" | "OFF" | "0" | "DISABLED") {
+        return None;
+    }
+    if let Some(hex) = s.strip_prefix("0X") {
+        return u32::from_str_radix(hex, 16).ok().filter(|&v| v > 0 && v < 256);
+    }
+    match s.as_str() {
+        "F1" => Some(0x70),
+        "F2" => Some(0x71),
+        "F3" => Some(0x72),
+        "F4" => Some(0x73),
+        "F5" => Some(0x74),
+        "F6" => Some(0x75),
+        "F7" => Some(0x76),
+        "F8" => Some(0x77),
+        "F9" => Some(0x78),
+        "F10" => Some(0x79),
+        "F11" => Some(0x7A),
+        "F12" => Some(0x7B),
+        "INSERT" | "INS" => Some(0x2D),
+        "DELETE" | "DEL" => Some(0x2E),
+        "HOME" => Some(0x24),
+        "END" => Some(0x23),
+        "PGUP" | "PAGEUP" | "PAGE_UP" => Some(0x21),
+        "PGDN" | "PAGEDOWN" | "PAGE_DOWN" => Some(0x22),
+        "SCROLLLOCK" | "SCROLL_LOCK" => Some(0x91),
+        "PAUSE" => Some(0x13),
+        _ => None,
+    }
+}
+
+pub fn format_vk(vk: Option<u32>) -> String {
+    match vk {
+        None => "none".into(),
+        Some(0x70..=0x7B) => format!("F{}", vk.unwrap() - 0x6F),
+        Some(0x2D) => "Insert".into(),
+        Some(0x2E) => "Delete".into(),
+        Some(0x24) => "Home".into(),
+        Some(0x23) => "End".into(),
+        Some(0x21) => "PgUp".into(),
+        Some(0x22) => "PgDn".into(),
+        Some(0x91) => "ScrollLock".into(),
+        Some(0x13) => "Pause".into(),
+        Some(v) => format!("0x{v:02X}"),
+    }
 }
 
 impl Default for Settings {
@@ -118,17 +296,77 @@ impl Default for Settings {
             steering_sensitivity: DEFAULT_STEERING_SENS,
             steering_deadzone_deg: DEFAULT_STEERING_DEADZONE_DEG,
             steering_lock_deg: DEFAULT_STEERING_LOCK_DEG,
+            menu_vk: Some(DEFAULT_MENU_VK),
         }
     }
 }
 
 impl Settings {
     pub fn load(ini_path: &Path) -> Self {
+        *INI_PATH.write().unwrap_or_else(|e| e.into_inner()) = Some(ini_path.to_path_buf());
         if !ini_path.exists() {
             let _ = std::fs::write(ini_path, DEFAULT_INI);
         }
         let text = std::fs::read_to_string(ini_path).unwrap_or_default();
-        Self::parse_with_env(&text, |k| std::env::var(k).ok())
+        let loaded = Self::parse_with_env(&text, |k| std::env::var(k).ok());
+        set_live(loaded);
+        loaded
+    }
+
+    pub fn save(&self, ini_path: &Path) -> std::io::Result<()> {
+        let sx = (self.gain_x * 100.0).round() as i32;
+        let invert_y = self.gain_y < 0.0;
+        let sy = (self.gain_y.abs() * 100.0).round() as i32;
+        let content = format!(
+            "# GyroAim configuration (place beside GyroAim.dll in VODKA's mods/ folder).\n\
+             # Environment variables LARP_DS_GYRO_* override values in this file when set.\n\
+             # Press {} in-game to open the live settings menu (Shift+{} reloads this file).\n\
+             \n\
+             [gyro]\n\
+             enabled = {}\n\
+             menu_key = {}\n\
+             sensitivity_x = {}\n\
+             sensitivity_y = {}\n\
+             invert_y = {}\n\
+             activation = {}\n\
+             driving = {}\n\
+             space = {}\n\
+             smoothing_ms = {:.1}\n\
+             tightening_dps = {:.1}\n\
+             deadzone_dps = {:.1}\n\
+             accel = {:.2}\n\
+             accel_min_dps = {:.1}\n\
+             accel_max_dps = {:.1}\n\
+             auto_calibrate = {}\n\
+             touch_gate = {}\n\
+             steering = {}\n\
+             steering_sensitivity = {:.2}\n\
+             steering_deadzone_deg = {:.1}\n\
+             steering_lock_deg = {:.1}\n",
+            format_vk(self.menu_vk),
+            format_vk(self.menu_vk),
+            self.enabled,
+            format_vk(self.menu_vk),
+            sx,
+            sy,
+            invert_y,
+            self.activation.as_str(),
+            self.driving.as_str(),
+            self.space.as_str(),
+            self.smoothing_ms,
+            self.tightening_dps,
+            self.deadzone_dps,
+            self.accel_max,
+            self.accel_min_dps,
+            self.accel_max_dps,
+            self.auto_calibrate,
+            self.touch_gate,
+            self.steering,
+            self.steering_sensitivity,
+            self.steering_deadzone_deg,
+            self.steering_lock_deg,
+        );
+        std::fs::write(ini_path, content)
     }
 
     pub fn parse_with_env(ini: &str, env: impl Fn(&str) -> Option<String>) -> Self {
@@ -183,6 +421,9 @@ impl Settings {
         let steering_sensitivity = get_f32("steering_sensitivity", "LARP_DS_GYRO_STEERING_SENS", DEFAULT_STEERING_SENS, 0.2, 5.0);
         let steering_deadzone_deg = get_f32("steering_deadzone_deg", "LARP_DS_GYRO_STEERING_DEADZONE", DEFAULT_STEERING_DEADZONE_DEG, 0.0, 15.0);
         let steering_lock_deg = get_f32("steering_lock_deg", "LARP_DS_GYRO_STEERING_LOCK", DEFAULT_STEERING_LOCK_DEG, 10.0, 90.0);
+        let menu_vk = get("menu_key", "LARP_DS_GYRO_MENU_KEY")
+            .map(|v| parse_vk(&v))
+            .unwrap_or(Some(DEFAULT_MENU_VK));
 
         Self {
             enabled,
@@ -203,6 +444,7 @@ impl Settings {
             steering_sensitivity,
             steering_deadzone_deg,
             steering_lock_deg,
+            menu_vk,
         }
     }
 

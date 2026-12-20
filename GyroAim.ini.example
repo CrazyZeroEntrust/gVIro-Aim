@@ -5,6 +5,10 @@
 # Enable or disable gyro aiming (true / false)
 enabled = true
 
+# Hotkey to open the live settings menu (Shift+<key> reloads GyroAim.ini).
+# Accepts F1-F12, Insert, Home, End, PgUp, PgDn, ScrollLock, Pause, 0x.., or none.
+menu_key = F4
+
 # Horizontal and vertical sensitivity multiplier in percent (1 - 300)
 sensitivity_x = 100
 sensitivity_y = 100

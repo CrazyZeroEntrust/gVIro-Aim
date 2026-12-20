@@ -125,6 +125,13 @@ impl Tilt {
         }
     }
 
+    pub fn set_settings(&mut self, s: Settings) {
+        self.deadzone_deg = s.steering_deadzone_deg;
+        self.lock_deg = s.steering_lock_deg;
+        self.sensitivity = s.steering_sensitivity;
+        self.enabled = s.steering;
+    }
+
     pub fn update(
         &mut self,
         id: u64,

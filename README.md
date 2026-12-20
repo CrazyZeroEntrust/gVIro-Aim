@@ -20,6 +20,9 @@ Drop `GyroAim.dll` into VODKA's `mods\` folder — no custom `vodka.exe` fork or
   - On foot & passenger seats (including wheelchairs): `l2_hold` (default), `weapon`, `l2_or_weapon`, or `always`
   - Driver / pilot seats: `r3_toggle` (default), `l2_hold`, or `off`
   - Automatically pauses during frontend, pause/shop menus, modals, and the radial weapon wheel
+- **In-game live settings shortcut (`F4` / `Shift+F4`):**
+  - Press **`F4`** (configurable via `menu_key`) to open the dark-themed live settings window — navigate with `↑`/`↓`, change with `←`/`→`/click/scroll, press `R` to reload, `Esc`/`F4` to close. Every change applies immediately and saves to `GyroAim.ini`.
+  - Press **`Shift+F4`** to reload `GyroAim.ini` without restarting.
 - **Advanced DualSense / DS4 features (ported from `joisful/vodka-dualsense`):**
   - **Touchpad-touch gating / ratcheting (`touch_gate`):** Only turn the camera while at least one finger touches the DualSense or DualShock 4 touchpad — lift your thumb to reposition cleanly
   - **Gravity-based gyro steering (`steering`):** Pitch-invariant tilt steering wheel while driving, with configurable sensitivity, deadzone, and lock angle; auto-recenters on vehicle entry and on a quick **two-finger touchpad tap**, and pauses gyro aiming while steering is live (injected via `xinput1_4.dll!XInputGetState` without patching game memory)
@@ -39,6 +42,7 @@ Environment variables `LARP_DS_GYRO_*` override values from `GyroAim.ini` when s
 | Key | Env override | Default | Description |
 |---|---|---|---|
 | `enabled` | `LARP_DS_GYRO` | `true` | Enable or disable gyro aiming |
+| `menu_key` | `LARP_DS_GYRO_MENU_KEY` | `F4` | Hotkey to toggle live settings menu (`Shift+<key>` reloads INI; `F1`–`F12`, `Insert`, `Home`, `End`, `PgUp`, `PgDn`, `ScrollLock`, `Pause`, `0x..`, `none`) |
 | `sensitivity_x` | `LARP_DS_GYRO_X` | `100` | Horizontal sensitivity (`1`–`300`%) |
 | `sensitivity_y` | `LARP_DS_GYRO_Y` | `100` | Vertical sensitivity (`1`–`300`%) |
 | `invert_y` | `LARP_DS_GYRO_INVERT_Y` | `false` | Invert vertical gyro axis |

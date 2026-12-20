@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows_sys::w;
 
-use crate::config::Settings;
+use crate::config::{self, Settings};
 use crate::gyro::{ImuCalibration, Motion, Tracker};
 
 const SONY_VID: u16 = 0x054C;
@@ -65,7 +65,16 @@ pub fn start(settings: Settings) {
             }
             let mut pads: Vec<SdlPad> = Vec::new();
             let mut last_scan = Instant::now() - Duration::from_secs(5);
+            let mut last_rev = config::revision();
             loop {
+                let rev = config::revision();
+                if rev != last_rev {
+                    last_rev = rev;
+                    let latest = config::current();
+                    for pad in &mut pads {
+                        pad.tracker.set_settings(latest);
+                    }
+                }
                 if last_scan.elapsed() >= Duration::from_secs(2) {
                     last_scan = Instant::now();
                     rescan(&api, &mut pads, settings);
