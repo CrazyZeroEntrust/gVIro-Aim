@@ -1,0 +1,58 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag (e.g. v0.1.0)'
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Run tests
+        run: cargo test --locked
+
+      - name: Build release DLL
+        run: cargo build --release --locked
+
+      - name: Package release zip and checksums
+        shell: pwsh
+        env:
+          TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+        run: |
+          $stage = Join-Path $env:RUNNER_TEMP 'GyroAim-stage'
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          Copy-Item 'target\release\GyroAim.dll', 'GyroAim.ini.example', 'README.md', 'LICENSE' -Destination $stage
+
+          $zip = "GyroAim-$env:TAG-win64.zip"
+          Compress-Archive -Path "$stage\*" -DestinationPath $zip -Force
+
+          $dllHash = (Get-FileHash -Algorithm SHA256 'target\release\GyroAim.dll').Hash.ToLower()
+          $zipHash = (Get-FileHash -Algorithm SHA256 $zip).Hash.ToLower()
+          @("$zipHash  $zip", "$dllHash  GyroAim.dll") | Set-Content -Path 'SHA256SUMS.txt' -Encoding ascii
+
+          "ZIP_NAME=$zip" | Out-File -FilePath $env:GITHUB_ENV -Append
+          "RELEASE_TAG=$env:TAG" | Out-File -FilePath $env:GITHUB_ENV -Append
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ env.RELEASE_TAG }}
+          name: GyroAim ${{ env.RELEASE_TAG }}
+          generate_release_notes: true
+          files: |
+            ${{ env.ZIP_NAME }}
+            SHA256SUMS.txt
