@@ -100,6 +100,8 @@ fn init(module_raw: usize) {
     let mut xinput_hooked = steering::install_xinput_hook();
     let mut last_xinput_try = std::time::Instant::now();
     let mut last_remap_check = std::time::Instant::now();
+    let mut last_ctx: Option<(bool, bool)> = None;
+    let mut last_stats = std::time::Instant::now();
 
     loop {
         if !xinput_hooked && last_xinput_try.elapsed() >= Duration::from_secs(2) {
@@ -112,6 +114,14 @@ fn init(module_raw: usize) {
         }
         let cur = config::current();
         let (driving, blocked) = game::refresh_context();
+        if last_ctx != Some((driving, blocked)) {
+            last_ctx = Some((driving, blocked));
+            tracing::info!(driving, blocked, "GyroAim context changed");
+        }
+        if last_stats.elapsed() >= Duration::from_secs(15) {
+            last_stats = std::time::Instant::now();
+            tracing::info!(calls = ?steering::xinput_call_counts(), "GyroAim XInputGetState calls per slot");
+        }
         steering::update_context(cur.steering, driving, blocked, std::time::Instant::now());
         std::thread::sleep(Duration::from_millis(4));
     }

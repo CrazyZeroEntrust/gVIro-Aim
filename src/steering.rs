@@ -29,6 +29,13 @@ static PADS: LazyLock<Mutex<Vec<(u64, f32, Instant)>>> = LazyLock::new(Mutex::de
 
 type XInputGetStateFn = unsafe extern "system" fn(u32, *mut XInputState) -> u32;
 static ORIG_XINPUT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static XI_CALLS: [AtomicU32; 4] = [const { AtomicU32::new(0) }; 4];
+static INJECT_LOGS: AtomicU32 = AtomicU32::new(0);
+
+/// How many times the game (or its layer) has called the hooked `XInputGetState`, per slot.
+pub fn xinput_call_counts() -> [u32; 4] {
+    [0, 1, 2, 3].map(|i| XI_CALLS[i].load(Ordering::Relaxed))
+}
 
 #[repr(C)]
 #[derive(Default)]
@@ -209,6 +216,12 @@ unsafe extern "system" fn xinput_get_state_detour(user_index: u32, state: *mut X
     }
     let orig: XInputGetStateFn = unsafe { std::mem::transmute(orig_addr) };
     let res = unsafe { orig(user_index, state) };
+    if let Some(calls) = XI_CALLS.get(user_index as usize)
+        && calls.fetch_add(1, Ordering::Relaxed) == 0
+    {
+        let buttons = if res == 0 && !state.is_null() { unsafe { (*state).gamepad.buttons } } else { 0 };
+        tracing::info!(user_index, result = res, buttons = format_args!("{buttons:#06x}"), "GyroAim XInputGetState first call");
+    }
     if res != 0 || state.is_null() {
         return res;
     }
@@ -235,6 +248,14 @@ unsafe extern "system" fn xinput_get_state_detour(user_index: u32, state: *mut X
             )
         };
         if injected {
+            if INJECT_LOGS.fetch_add(1, Ordering::Relaxed) < 10 {
+                tracing::info!(
+                    driving = crate::gyro::driving_seat(),
+                    blocked = crate::gyro::world_paused(),
+                    buttons = format_args!("{:#06x}", unsafe { (*state).gamepad.buttons }),
+                    "GyroAim remap injected into XInput slot 0"
+                );
+            }
             // Games that poll the packet number must see injected presses as changes.
             unsafe { (*state).packet_number ^= 0x4000_0000 };
         }
