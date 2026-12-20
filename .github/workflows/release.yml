@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag (e.g. v0.1.0)'
+        description: 'Release tag (e.g. v0.2.0)'
         required: true
         type: string
 
@@ -17,8 +17,26 @@ permissions:
 jobs:
   release:
     runs-on: windows-latest
+    env:
+      TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref }}
+
+      # The DLL compares its own version to the latest release tag to show the
+      # in-game update notice, so a tag that differs from Cargo.toml would make
+      # that build report an update forever. Refuse to release it.
+      - name: Check tag matches Cargo.toml version
+        shell: pwsh
+        run: |
+          $line = Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1
+          if (-not $line) { throw 'No version found in Cargo.toml' }
+          $version = $line.Matches[0].Groups[1].Value
+          if ($env:TAG -ne "v$version") {
+            throw "Tag '$env:TAG' does not match Cargo.toml version '$version' (expected 'v$version'). Bump Cargo.toml or fix the tag."
+          }
+          "Releasing v$version"
 
       - uses: dtolnay/rust-toolchain@stable
 
@@ -30,8 +48,6 @@ jobs:
 
       - name: Package release zip and checksums
         shell: pwsh
-        env:
-          TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
         run: |
           $stage = Join-Path $env:RUNNER_TEMP 'GyroAim-stage'
           New-Item -ItemType Directory -Force -Path $stage | Out-Null
@@ -45,13 +61,26 @@ jobs:
           @("$zipHash  $zip", "$dllHash  GyroAim.dll") | Set-Content -Path 'SHA256SUMS.txt' -Encoding ascii
 
           "ZIP_NAME=$zip" | Out-File -FilePath $env:GITHUB_ENV -Append
-          "RELEASE_TAG=$env:TAG" | Out-File -FilePath $env:GITHUB_ENV -Append
+
+      # Hand-written notes live in .github/release-notes/<tag>.md; the
+      # auto-generated changelog is appended below them.
+      - name: Pick release notes
+        shell: pwsh
+        run: |
+          $notes = ".github/release-notes/$env:TAG.md"
+          if (-not (Test-Path $notes)) {
+            $notes = Join-Path $env:RUNNER_TEMP 'notes.md'
+            "## GyroAim $env:TAG" | Set-Content -Path $notes -Encoding utf8
+            Write-Warning "No .github/release-notes/$env:TAG.md; using generated notes only."
+          }
+          "NOTES_PATH=$notes" | Out-File -FilePath $env:GITHUB_ENV -Append
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ env.RELEASE_TAG }}
-          name: GyroAim ${{ env.RELEASE_TAG }}
+          tag_name: ${{ env.TAG }}
+          name: GyroAim ${{ env.TAG }}
+          body_path: ${{ env.NOTES_PATH }}
           generate_release_notes: true
           files: |
             ${{ env.ZIP_NAME }}
