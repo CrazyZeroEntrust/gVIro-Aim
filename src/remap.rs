@@ -99,6 +99,8 @@ pub struct Target {
     /// Drive the left / right stick from a touchpad's finger position (SDL path only).
     pub lstick: bool,
     pub rstick: bool,
+    /// Send the touchpad's finger movement to the game as real mouse movement.
+    pub mouse: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -120,6 +122,8 @@ pub struct Eval {
     /// Stick positions (-1..=1, y down) taken from a touchpad finger.
     pub left: Option<(f32, f32)>,
     pub right: Option<(f32, f32)>,
+    /// Bit n = touchpad n is currently in mouse mode (rule matched, finger down).
+    pub mouse_pads: u32,
 }
 
 /// What the game is doing right now, as `game.rs` reads it.
@@ -132,10 +136,29 @@ pub struct GameCtx {
     pub wheel: bool,
 }
 
+/// `mouse_sensitivity` etc. in `GyroRemap.ini`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MouseCfg {
+    /// Pixels moved by sliding a finger across the whole pad, per 1.0 of sensitivity.
+    pub sens_x: f32,
+    pub sens_y: f32,
+    pub invert_y: bool,
+}
+
+impl Default for MouseCfg {
+    fn default() -> Self {
+        Self { sens_x: 1.0, sens_y: 1.0, invert_y: false }
+    }
+}
+
+/// Pixels for a full-width swipe at sensitivity 1.0.
+const MOUSE_PX_PER_PAD: f32 = 1200.0;
+
 #[derive(Clone, Debug, Default)]
 pub struct RemapConfig {
     radio_hud: Option<u32>,
     probe_hud: bool,
+    mouse: MouseCfg,
     shift: Option<Source>,
     rules: Vec<Rule>,
 }
@@ -196,6 +219,7 @@ fn parse_target(raw: &str) -> Option<(Target, bool)> {
             "Y" => t.buttons |= XI_Y,
             "LSTICK" => t.lstick = true,
             "RSTICK" => t.rstick = true,
+            "MOUSE" => t.mouse = true,
             "LT" | "L2" => t.lt = true,
             "RT" | "R2" => t.rt = true,
             _ => return None,
@@ -231,6 +255,24 @@ pub fn parse(text: &str) -> (RemapConfig, Vec<String>) {
             cfg.probe_hud = matches!(val.to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on");
             continue;
         }
+        if matches!(key.as_str(), "mouse_sensitivity" | "mouse_sensitivity_x" | "mouse_sensitivity_y") {
+            match val.parse::<f32>().ok().filter(|v| v.is_finite() && (0.01..=50.0).contains(v)) {
+                Some(v) => {
+                    if key != "mouse_sensitivity_y" {
+                        cfg.mouse.sens_x = v;
+                    }
+                    if key != "mouse_sensitivity_x" {
+                        cfg.mouse.sens_y = v;
+                    }
+                }
+                None => warnings.push(format!("line {}: {key} must be a number from 0.01 to 50", n + 1)),
+            }
+            continue;
+        }
+        if key == "mouse_invert_y" {
+            cfg.mouse.invert_y = matches!(val.to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on");
+            continue;
+        }
         if key == "shift" {
             match parse_source(val) {
                 Some(s) => cfg.shift = Some(s),
@@ -264,6 +306,10 @@ pub fn parse(text: &str) -> (RemapConfig, Vec<String>) {
         };
         if (target.lstick || target.rstick) && !matches!(source, Source::Touch(_)) {
             warnings.push(format!("line {}: LSTICK / RSTICK need a touchN source", n + 1));
+            continue;
+        }
+        if target.mouse && !matches!(source, Source::Touch(_)) {
+            warnings.push(format!("line {}: MOUSE needs a touchN source", n + 1));
             continue;
         }
         if suppress && !matches!(source, Source::Btn(_)) {
@@ -328,7 +374,11 @@ pub fn evaluate_xy(
             out.target.rt |= rule.target.rt;
             out.target.lstick |= rule.target.lstick;
             out.target.rstick |= rule.target.rstick;
+            out.target.mouse |= rule.target.mouse;
             if let Source::Touch(n) = rule.source {
+                if rule.target.mouse {
+                    out.mouse_pads |= 1u32 << n;
+                }
                 let stick = pad_to_stick(xy[usize::from(n)]);
                 if rule.target.lstick {
                     out.left = Some(stick);
@@ -459,6 +509,100 @@ pub fn sdl_axis(axis: i32, real: i16, g: GameCtx) -> i16 {
         _ => real,
     }
 }
+
+struct MouseState {
+    prev: [Option<(f32, f32)>; MAX_TOUCHPADS as usize],
+    frac: (f32, f32),
+}
+
+static MOUSE: LazyLock<Mutex<MouseState>> =
+    LazyLock::new(|| Mutex::new(MouseState { prev: [None; MAX_TOUCHPADS as usize], frac: (0.0, 0.0) }));
+
+/// Pure core of the mouse mode: turns this tick's finger positions into
+/// whole-pixel mouse deltas, carrying the sub-pixel remainder.
+fn mouse_delta(
+    st: &mut MouseState,
+    cfg: MouseCfg,
+    pads: u32,
+    touch: u32,
+    xy: &[(f32, f32); MAX_TOUCHPADS as usize],
+) -> (i32, i32) {
+    let (mut dx, mut dy) = (0.0f32, 0.0f32);
+    for n in 0..MAX_TOUCHPADS as usize {
+        let active = pads & (1 << n) != 0 && touch & (1 << n) != 0;
+        if !active {
+            st.prev[n] = None;
+            continue;
+        }
+        if let Some(p) = st.prev[n] {
+            dx += (xy[n].0 - p.0) * MOUSE_PX_PER_PAD * cfg.sens_x;
+            let sy = if cfg.invert_y { -1.0 } else { 1.0 };
+            dy += (xy[n].1 - p.1) * MOUSE_PX_PER_PAD * cfg.sens_y * sy;
+        }
+        st.prev[n] = Some(xy[n]);
+    }
+    if pads == 0 && touch == 0 {
+        st.frac = (0.0, 0.0);
+    }
+    let fx = st.frac.0 + dx;
+    let fy = st.frac.1 + dy;
+    let (ix, iy) = (fx.trunc(), fy.trunc());
+    st.frac = (fx - ix, fy - iy);
+    (ix as i32, iy as i32)
+}
+
+/// Called every SDL poll tick: moves the real mouse by the finger's movement
+/// on pads that have an active `MOUSE` rule. Only while the game window is in front.
+pub fn mouse_step(g: GameCtx) {
+    let cfg = CONFIG.read().unwrap_or_else(|e| e.into_inner());
+    if cfg.is_empty() {
+        return;
+    }
+    let touch = SDL_TOUCH.load(Ordering::Acquire);
+    let xy = *TOUCH_XY.lock().unwrap_or_else(|e| e.into_inner());
+    let ev = evaluate_xy(&cfg, context(g), SDL_BUTTONS.load(Ordering::Acquire), touch, &xy);
+    let (dx, dy) = mouse_delta(&mut MOUSE.lock().unwrap_or_else(|e| e.into_inner()), cfg.mouse, ev.mouse_pads, touch, &xy);
+    if (dx != 0 || dy != 0) && game_in_front() {
+        send_mouse_move(dx, dy);
+    }
+}
+
+#[cfg(windows)]
+fn game_in_front() -> bool {
+    use windows_sys::Win32::System::Threading::GetCurrentProcessId;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
+    unsafe {
+        let hwnd = GetForegroundWindow();
+        if hwnd.is_null() {
+            return false;
+        }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, &mut pid);
+        pid == GetCurrentProcessId()
+    }
+}
+
+#[cfg(windows)]
+fn send_mouse_move(dx: i32, dy: i32) {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_MOVE, MOUSEINPUT, SendInput};
+    let input = INPUT {
+        r#type: INPUT_MOUSE,
+        Anonymous: INPUT_0 {
+            mi: MOUSEINPUT { dx, dy, mouseData: 0, dwFlags: MOUSEEVENTF_MOVE, time: 0, dwExtraInfo: 0 },
+        },
+    };
+    unsafe {
+        SendInput(1, &input, std::mem::size_of::<INPUT>() as i32);
+    }
+}
+
+#[cfg(not(windows))]
+fn game_in_front() -> bool {
+    false
+}
+
+#[cfg(not(windows))]
+fn send_mouse_move(_dx: i32, _dy: i32) {}
 
 /// `(radio_hud, probe_hud)` from the loaded ini.
 pub fn hud_settings() -> (Option<u32>, bool) {
@@ -625,4 +769,23 @@ nope.btn1 = A
         publish_sdl(0, 0, [(0.5, 0.5); 8]);
     }
 
+
+    #[test]
+    fn mouse_rule_moves_by_finger_delta_with_sensitivity() {
+        let (cfg, warns) = parse("mouse_sensitivity = 2\nany.touch1 = MOUSE\nany.btn1 = MOUSE\n");
+        assert_eq!(warns.len(), 1, "{warns:?}"); // MOUSE needs a touch source
+        let mut st = MouseState { prev: [None; 8], frac: (0.0, 0.0) };
+        let mut xy = [(0.5, 0.5); 8];
+        let ev = evaluate_xy(&cfg, Ctx::Foot, 0, 2, &xy);
+        assert_eq!(ev.mouse_pads, 2);
+        assert_eq!(mouse_delta(&mut st, cfg.mouse, ev.mouse_pads, 2, &xy), (0, 0)); // first contact
+        xy[1] = (0.51, 0.5);
+        let (dx, dy) = mouse_delta(&mut st, cfg.mouse, 2, 2, &xy); // 0.01 * 1200 * 2 = 24 (float rounding)
+        assert!((23..=24).contains(&dx) && dy == 0, "{dx} {dy}");
+        let ev = evaluate_xy(&cfg, Ctx::Foot, 0, 0, &xy);
+        assert_eq!(ev.mouse_pads, 0); // finger lifted
+        assert_eq!(mouse_delta(&mut st, cfg.mouse, 0, 0, &xy), (0, 0));
+        xy[1] = (0.9, 0.9);
+        assert_eq!(mouse_delta(&mut st, cfg.mouse, 2, 2, &xy), (0, 0)); // new touch, no jump
+    }
 }

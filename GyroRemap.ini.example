@@ -45,3 +45,10 @@
 
 # Example: left trackpad moves the selection while the weapon wheel is open
 # wheel.touch0 = LSTICK
+
+# Real mouse movement from a trackpad (sliding a finger moves the mouse, like a
+# laptop touchpad). Only sent while the game window is in front.
+# Sensitivity 1.0 = a swipe across the whole pad moves about 1200 pixels.
+# mouse_sensitivity = 1.0        # or mouse_sensitivity_x / mouse_sensitivity_y
+# mouse_invert_y = false
+# any.touch1 = MOUSE

@@ -220,6 +220,7 @@ pub fn start() {
                     Motion::record(&mut SDL_MOTION.lock().unwrap_or_else(PoisonError::into_inner), motion);
                 }
                 remap::publish_sdl(all_buttons, all_touch, all_xy);
+                remap::mouse_step(crate::gyro::game_ctx());
                 std::thread::sleep(Duration::from_millis(4));
             }
         });
