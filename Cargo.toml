@@ -1,0 +1,36 @@
+[package]
+name = "vodka-gyro-aim"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+description = "Standalone pure-Rust 6-DOF gyro aiming mod for VODKA (DualShock 4, DualSense, SDL3 motion pads)"
+publish = false
+
+[lib]
+name = "GyroAim"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+minhook = "0.9"
+tracing = { version = "0.1", features = ["release_max_level_info"] }
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "std"] }
+windows-sys = { version = "0.61", features = [
+    "Win32_Devices_DeviceAndDriverInstallation",
+    "Win32_Devices_HumanInterfaceDevice",
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Diagnostics_Debug",
+    "Win32_System_IO",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
+    "Win32_System_SystemServices",
+    "Win32_System_Threading",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[profile.release]
+opt-level = 3
+strip = true
+lto = true
+codegen-units = 1

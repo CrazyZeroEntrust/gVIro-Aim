@@ -1,0 +1,74 @@
+# vodka-gyro-aim (`GyroAim.dll`)
+
+Standalone pure-Rust 6-DOF gyro aiming mod for [VODKA](https://github.com/skuza-oss/vodka) (GTA VI Xbox Series build `1.0.2.1`).
+
+Drop `GyroAim.dll` into VODKA's `mods\` folder — no custom `vodka.exe` fork or ViceHook required (uses ViceHook's `getGameBase` / `getGameVersion` as a fast path when installed, otherwise locates the mapped `1.0.2.1` image directly).
+
+## Features
+
+- **Controllers:**
+  - **DualShock 4** (both revisions + Sony wireless adapter / virtual DS4) over USB & Bluetooth via read-only Windows HID
+  - **DualSense & DualSense Edge** over USB & Bluetooth via read-only Windows HID
+  - **SDL3 motion pads** (Switch Pro, Steam Deck, 8BitDo, etc.) via non-destructive `SDL_GetGamepadSensorData` when `SDL3.dll` is loaded (skips Sony VID `0x054C` so DualShock 4 / DualSense are never double-counted)
+- **Camera fusion:**
+  - Complementary gyro + accelerometer gravity fusion (**Player Space**, **World Space**, or **Local Pad**)
+  - Factory IMU calibration parsing (including DS4 BT/dongle swapped axis order)
+  - Automatic rest-bias calibration while inactive (never learns slow pans as bias)
+  - Frame-rate and report-rate independent angular integration (hardware 3 MHz PS5 / 187.5 kHz DS4 timestamps)
+  - Configurable smoothing window, small-movement tightening, speed deadzone, and fast-turn acceleration
+- **Context-aware activation (read-only ECS checks, build `1.0.2.1`):**
+  - On foot & passenger seats (including wheelchairs): `l2_hold` (default), `weapon`, `l2_or_weapon`, or `always`
+  - Driver / pilot seats: `r3_toggle` (default), `l2_hold`, or `off`
+  - Automatically pauses during frontend, pause/shop menus, modals, and the radial weapon wheel
+- **Advanced DualSense / DS4 features (ported from `joisful/vodka-dualsense`):**
+  - **Touchpad-touch gating / ratcheting (`touch_gate`):** Only turn the camera while at least one finger touches the DualSense or DualShock 4 touchpad — lift your thumb to reposition cleanly
+  - **Gravity-based gyro steering (`steering`):** Pitch-invariant tilt steering wheel while driving, with configurable sensitivity, deadzone, and lock angle; auto-recenters on vehicle entry and on a quick **two-finger touchpad tap**, and pauses gyro aiming while steering is live (injected via `xinput1_4.dll!XInputGetState` without patching game memory)
+
+## Installation
+
+1. Copy `GyroAim.dll` into `<VODKA folder>\mods\`.
+2. Optional: copy `GyroAim.ini.example` to `<VODKA folder>\mods\GyroAim.ini` and customize your settings (on first run, `GyroAim.dll` creates a default `GyroAim.ini` automatically if missing).
+3. Launch the game normally. Check `<VODKA folder>\mods\GyroAim.log` for connection and hook diagnostics.
+
+> **Note:** If you are running a VODKA build with built-in gyro aiming (`LARP_DS_GYRO=1`), turn one of them off so gyro turns are not applied twice.
+
+## Configuration (`GyroAim.ini`)
+
+Environment variables `LARP_DS_GYRO_*` override values from `GyroAim.ini` when set:
+
+| Key | Env override | Default | Description |
+|---|---|---|---|
+| `enabled` | `LARP_DS_GYRO` | `true` | Enable or disable gyro aiming |
+| `sensitivity_x` | `LARP_DS_GYRO_X` | `100` | Horizontal sensitivity (`1`–`300`%) |
+| `sensitivity_y` | `LARP_DS_GYRO_Y` | `100` | Vertical sensitivity (`1`–`300`%) |
+| `invert_y` | `LARP_DS_GYRO_INVERT_Y` | `false` | Invert vertical gyro axis |
+| `activation` | `LARP_DS_GYRO_ACTIVATION` | `l2_hold` | On-foot/passenger activation: `l2_hold`, `weapon`, `l2_or_weapon`, `always` |
+| `driving` | `LARP_DS_GYRO_DRIVING` | `r3_toggle` | Driver/pilot activation: `r3_toggle`, `l2_hold`, `off` |
+| `space` | `LARP_DS_GYRO_SPACE` | `player` | Projection space: `player`, `world`, `local` |
+| `smoothing_ms` | `LARP_DS_GYRO_SMOOTHING` | `10` | Smoothing window in ms (`0`–`50`, or `off`/`low`/`medium`/`high`) |
+| `tightening_dps` | `LARP_DS_GYRO_TIGHTENING` | `3.0` | Small-movement stabilization threshold in deg/s (`0`–`20`) |
+| `deadzone_dps` | `LARP_DS_GYRO_DEADZONE` | `0.5` | Speed deadzone in deg/s (`0`–`5`) |
+| `accel` | `LARP_DS_GYRO_ACCEL` | `1.0` | Fast-turn acceleration multiplier (`1.0`–`4.0`) |
+| `accel_min_dps` | `LARP_DS_GYRO_ACCEL_MIN` | `5.0` | Speed where acceleration begins (deg/s) |
+| `accel_max_dps` | `LARP_DS_GYRO_ACCEL_MAX` | `75.0` | Speed where acceleration peaks (deg/s) |
+| `auto_calibrate` | `LARP_DS_GYRO_AUTOCAL` | `true` | Learn rest gyro bias automatically while inactive |
+| `touch_gate` | `LARP_DS_GYRO_TOUCH` | `false` | Only aim while a finger touches the DualSense/DS4 touchpad (ratcheting) |
+| `steering` | `LARP_DS_GYRO_STEERING` | `false` | Tilt-based gyro steering while driving (via `xinput1_4.dll!XInputGetState`) |
+| `steering_sensitivity` | `LARP_DS_GYRO_STEERING_SENS` | `1.0` | Steering sensitivity multiplier (`0.2`–`5.0`) |
+| `steering_deadzone_deg` | `LARP_DS_GYRO_STEERING_DEADZONE` | `1.5` | Steering tilt deadzone in degrees (`0.0`–`15.0`) |
+| `steering_lock_deg` | `LARP_DS_GYRO_STEERING_LOCK` | `45.0` | Tilt angle in degrees for full steering lock (`10.0`–`90.0`) |
+
+## Building from source
+
+Requires Rust (stable MSVC toolchain on Windows):
+
+```powershell
+cargo test
+cargo build --release
+```
+
+The built DLL is written to `target\release\GyroAim.dll`.
+
+## License
+
+GPL-3.0-or-later. Calibration and report layouts reference [libsdl-org/SDL](https://github.com/libsdl-org/SDL) (`SDL_hidapi_ps5.c`, `SDL_hidapi_ps4.c`). Player/World-Space gyro projection formulas reference [GamepadMotionHelpers](https://github.com/JibbSmart/GamepadMotionHelpers) (MIT). Touchpad-touch gating, two-finger tap recentering, and gravity-tilt steering reference [joisful/vodka-dualsense](https://github.com/joisful/vodka-dualsense) (GPL-3.0). Extracted from the pure-Rust gyro aiming PR for [skuza-oss/vodka](https://github.com/skuza-oss/vodka).

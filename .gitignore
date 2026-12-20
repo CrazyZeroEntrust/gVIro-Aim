@@ -1,0 +1,4 @@
+/target
+*.log
+*.ini
+!GyroAim.ini.example

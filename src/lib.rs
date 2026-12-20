@@ -1,0 +1,117 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Standalone native VODKA mod (`mods/GyroAim.dll`) providing pure-Rust 6-DOF
+//! gyro aiming for DualShock 4, DualSense / DualSense Edge, and SDL3 motion pads.
+//!
+//! No VODKA fork or ViceHook installation is required. When ViceHook is loaded,
+//! its `getGameBase` / `getGameVersion` helpers are used as a fast path.
+#![allow(non_snake_case)]
+
+pub mod config;
+pub mod game;
+pub mod gyro;
+pub mod hid;
+pub mod hook;
+pub mod sdl;
+pub mod steering;
+pub mod touchpad;
+
+use std::ffi::c_void;
+use std::path::PathBuf;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+use windows_sys::Win32::Foundation::HMODULE;
+use windows_sys::Win32::System::LibraryLoader::{
+    GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_PIN, GetModuleFileNameW,
+    GetModuleHandleExW,
+};
+use windows_sys::Win32::System::SystemServices::DLL_PROCESS_ATTACH;
+
+const NAME: &str = "GyroAim";
+static STARTED: AtomicBool = AtomicBool::new(false);
+
+fn mod_dir(module: HMODULE) -> Option<PathBuf> {
+    let mut buf = [0u16; 2048];
+    let n = unsafe { GetModuleFileNameW(module, buf.as_mut_ptr(), buf.len() as u32) } as usize;
+    if n == 0 || n >= buf.len() {
+        return None;
+    }
+    use std::os::windows::ffi::OsStringExt;
+    Some(PathBuf::from(std::ffi::OsString::from_wide(&buf[..n])).parent()?.to_path_buf())
+}
+
+fn init(module_raw: usize) {
+    let dir = mod_dir(module_raw as HMODULE).unwrap_or_else(|| PathBuf::from("."));
+    if let Ok(file) = std::fs::File::create(dir.join(format!("{NAME}.log"))) {
+        let _ = tracing_subscriber::fmt()
+            .with_writer(Mutex::new(file))
+            .with_ansi(false)
+            .with_target(false)
+            .try_init();
+    }
+    let ini_path = dir.join(format!("{NAME}.ini"));
+    let settings = config::Settings::load(&ini_path);
+    tracing::info!(
+        version = env!("CARGO_PKG_VERSION"),
+        enabled = settings.enabled,
+        activation = ?settings.activation,
+        driving = ?settings.driving,
+        space = ?settings.space,
+        smoothing_ms = settings.smoothing_ms,
+        tightening_dps = settings.tightening_dps,
+        deadzone_dps = settings.deadzone_dps,
+        accel = settings.accel_max,
+        auto_calibrate = settings.auto_calibrate,
+        touch_gate = settings.touch_gate,
+        steering = settings.steering,
+        "{NAME} initialized"
+    );
+    if !settings.enabled {
+        tracing::info!("{NAME} disabled in {NAME}.ini / LARP_DS_GYRO");
+        return;
+    }
+
+    match hook::wait_and_install() {
+        Ok(base) => {
+            tracing::info!(base = format_args!("{base:#x}"), "{NAME} hooked look_pull (build 1.0.2.1)");
+        }
+        Err(err) => {
+            tracing::warn!(%err, "{NAME} could not install look_pull hook; staying idle");
+            return;
+        }
+    }
+
+    if settings.steering {
+        steering::install_xinput_hook();
+    }
+    hid::start(settings);
+    sdl::start(settings);
+
+    loop {
+        let (driving, blocked) = game::refresh_context();
+        steering::update_context(settings.steering, driving, blocked, std::time::Instant::now());
+        std::thread::sleep(Duration::from_millis(4));
+    }
+}
+
+#[unsafe(no_mangle)]
+#[allow(non_snake_case)]
+pub extern "system" fn DllMain(module: HMODULE, reason: u32, _reserved: *mut c_void) -> i32 {
+    if reason == DLL_PROCESS_ATTACH && !STARTED.swap(true, Ordering::AcqRel) {
+        // Pin the module because our MinHook detour stays installed for process lifetime.
+        let mut pinned: HMODULE = std::ptr::null_mut();
+        unsafe {
+            let _ = GetModuleHandleExW(
+                GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
+                module as *const u16,
+                &mut pinned,
+            );
+        }
+        let raw = module as usize;
+        let _ = std::thread::Builder::new()
+            .name("gyro-aim-init".into())
+            .spawn(move || init(raw));
+    }
+    1
+}

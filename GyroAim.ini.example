@@ -1,0 +1,50 @@
+# GyroAim configuration (place beside GyroAim.dll in VODKA's mods/ folder).
+# Environment variables LARP_DS_GYRO_* override values in this file when set.
+
+[gyro]
+# Enable or disable gyro aiming (true / false)
+enabled = true
+
+# Horizontal and vertical sensitivity multiplier in percent (1 - 300)
+sensitivity_x = 100
+sensitivity_y = 100
+invert_y = false
+
+# On-foot & passenger activation: l2_hold | weapon | l2_or_weapon | always
+activation = l2_hold
+
+# Driver / pilot activation (passengers follow 'activation'): r3_toggle | l2_hold | off
+driving = r3_toggle
+
+# Coordinate space: player | world | local
+space = player
+
+# Smoothing window in milliseconds (0 - 50; also accepts off | low | medium | high)
+smoothing_ms = 10
+
+# Small movement stabilization threshold in deg/s (0 - 20)
+tightening_dps = 3.0
+
+# Speed deadzone in deg/s (0 - 5)
+deadzone_dps = 0.5
+
+# Fast-turn acceleration multiplier (1.0 = linear, up to 4.0)
+accel = 1.0
+accel_min_dps = 5.0
+accel_max_dps = 75.0
+
+# Automatically learn tiny rest gyro bias while inactive (true / false)
+auto_calibrate = true
+
+# Touchpad-touch gating / ratcheting for DualSense & DualShock 4 (true / false)
+# When true, gyro aiming only turns the camera while a finger touches the touchpad.
+touch_gate = false
+
+# Gravity-based gyro steering wheel while driving (true / false)
+# Tilting the controller left/right steers; auto-recenters on entering a vehicle
+# and on a quick two-finger tap on the touchpad. Suspends gyro aiming while driving.
+# Requires XInput (Xbox / DS4Windows / Steam Input) to inject steering via xinput1_4.dll.
+steering = false
+steering_sensitivity = 1.0
+steering_deadzone_deg = 1.5
+steering_lock_deg = 45.0
