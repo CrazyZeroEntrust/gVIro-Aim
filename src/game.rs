@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Read-only ECS and UI state inspection for GTA VI Xbox Series build 1.0.2.1.
-//! Zero game memory writes.
+//! Zero game memory writes; every pointer-chasing read is fault-safe (`peek`).
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -27,11 +27,6 @@ const HUD_SHOP_MENU: u32 = 0x4ce0_2008;
 const ENTITY_TYPE_VEHICLE: u8 = 2;
 const ENTITY_TYPE_PED: u8 = 3;
 const INVALID_HANDLE_IDX: u32 = 0x0001_ffff;
-const MODEL_TYPE_MASK: u8 = 0x07;
-const MODEL_TYPE_VEHICLE: u8 = 5;
-const VEH_MODEL_TYPE_OFF: u64 = 0x1dc;
-const VEH_TYPE_AIRCRAFT_MASK: u32 = 0x62;
-const VEH_TYPE_BOAT_MASK: u32 = 0x0e00;
 
 const PED_COMP_STRIDE: usize = 0x0abb_eecc;
 const PED_COMP_MAP: usize = 0x0abb_eed8;
@@ -83,10 +78,48 @@ pub fn camera_active() -> bool {
     let mut pid = 0u32;
     // SAFETY: queries foreground window into a local u32.
     unsafe { GetWindowThreadProcessId(GetForegroundWindow(), &mut pid) };
-    if pid != std::process::id() || crate::menu::is_focused() {
+    if pid != std::process::id() {
         return false;
     }
     !world_blocked()
+}
+
+/// Reads a `T` from game memory without ever faulting: memory the game frees or
+/// unmaps between our pointer checks and the read gives `None` instead of
+/// crashing the whole process (these reads run on our own background thread,
+/// racing the game).
+#[inline]
+fn peek<T: Copy>(addr: u64) -> Option<T> {
+    use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    if !(0x1_0000..0x0000_7fff_ffff_0000).contains(&addr) {
+        return None;
+    }
+    let mut out = std::mem::MaybeUninit::<T>::uninit();
+    let mut read = 0usize;
+    // SAFETY: ReadProcessMemory copies into `out` or fails; it never faults.
+    let ok = unsafe {
+        ReadProcessMemory(
+            GetCurrentProcess(),
+            addr as *const std::ffi::c_void,
+            out.as_mut_ptr().cast(),
+            size_of::<T>(),
+            &mut read,
+        )
+    };
+    // SAFETY: fully written when the call succeeded with the whole size.
+    (ok != 0 && read == size_of::<T>()).then(|| unsafe { out.assume_init() })
+}
+
+#[inline]
+fn peek_ptr(addr: u64) -> Option<u64> {
+    peek::<u64>(addr).filter(|&p| ptr_ok(p))
+}
+
+/// Reads a value at an offset into the verified title image.
+#[inline]
+fn image<T: Copy>(base: usize, rva: usize) -> Option<T> {
+    peek((base + rva) as u64)
 }
 
 pub fn world_blocked() -> bool {
@@ -94,30 +127,28 @@ pub fn world_blocked() -> bool {
     if base == 0 {
         return false;
     }
-    // SAFETY: `TITLE_BASE` is only set for verified build 1.0.2.1.
-    unsafe {
-        let byte = |rva: usize| *((base + rva) as *const u8);
-        if byte(UI_FRONTEND_ACTIVE) != 0
-            || byte(USER_PAUSE) != 0
-            || byte(MENU_PAUSE) != 0
-            || byte(SYS_PAUSE) != 0
-            || ((base + LOCAL_PLAYER) as *const u64).read_unaligned() == 0
-            || ((base + EXTRA_PAUSE) as *const u32).read_unaligned() != 0
-        {
-            return true;
-        }
-        let modal = ((base + UI_MODAL_MGR) as *const u64).read_unaligned();
-        if ptr_ok(modal) && ((modal + 0x14) as *const u32).read_unaligned() != 0 {
-            return true;
-        }
-        if let Some((entries, count)) = hud_table(base) {
-            let vis = |hash| hud_comp_visible(base, entries, count, hash).unwrap_or(false);
-            if vis(HUD_PAUSE_MENU) || vis(HUD_SHOP_MENU) || vis(HUD_QUICK_SELECT) {
-                return true;
-            }
-        }
-        false
+    let flag = |rva: usize| image::<u8>(base, rva).is_none_or(|b| b != 0);
+    if flag(UI_FRONTEND_ACTIVE)
+        || flag(USER_PAUSE)
+        || flag(MENU_PAUSE)
+        || flag(SYS_PAUSE)
+        || image::<u64>(base, LOCAL_PLAYER).is_none_or(|p| p == 0)
+        || image::<u32>(base, EXTRA_PAUSE).is_none_or(|v| v != 0)
+    {
+        return true;
     }
+    if let Some(modal) = image::<u64>(base, UI_MODAL_MGR).filter(|&m| ptr_ok(m))
+        && peek::<u32>(modal + 0x14).is_some_and(|v| v != 0)
+    {
+        return true;
+    }
+    if let Some((entries, count)) = hud_table(base) {
+        let vis = |hash| hud_comp_visible(base, entries, count, hash).unwrap_or(false);
+        if vis(HUD_PAUSE_MENU) || vis(HUD_SHOP_MENU) || vis(HUD_QUICK_SELECT) {
+            return true;
+        }
+    }
+    false
 }
 
 /// Refreshes global gyro context and returns `(in_driving_seat, blocked)`.
@@ -133,13 +164,9 @@ pub fn refresh_context() -> (bool, bool) {
         gyro::set_weapon_held(false);
         return (false, true);
     }
-    // SAFETY: `TITLE_BASE` is only set for verified build 1.0.2.1; all pointers checked.
-    let driving = unsafe {
-        let d = in_driving_seat_in(base);
-        gyro::set_driving_seat(d);
-        gyro::set_weapon_held(holding_weapon_in(base));
-        d
-    };
+    let driving = in_driving_seat_in(base).unwrap_or(false);
+    gyro::set_driving_seat(driving);
+    gyro::set_weapon_held(holding_weapon_in(base).unwrap_or(false));
     (driving, false)
 }
 
@@ -148,60 +175,42 @@ pub fn engine_time_ms() -> u32 {
     if base == 0 {
         return 0;
     }
-    // SAFETY: `ENGINE_TIME_MS` lies inside the mapped 1.0.2.1 image.
-    unsafe { ((base + ENGINE_TIME_MS) as *const u32).read_unaligned() }
+    image::<u32>(base, ENGINE_TIME_MS).unwrap_or(0)
 }
 
-unsafe fn hud_table(base: usize) -> Option<(u64, usize)> {
-    unsafe {
-        let mgr = ((base + UI_HUD_MGR) as *const u64).read_unaligned();
-        if !ptr_ok(mgr) {
-            return None;
-        }
-        let entries = ((mgr + 0x20) as *const u64).read_unaligned();
-        let count = ((mgr + 0x28) as *const u16).read_unaligned() as usize;
-        ((1..=4096).contains(&count) && ptr_ok(entries)).then_some((entries, count))
-    }
+fn hud_table(base: usize) -> Option<(u64, usize)> {
+    let mgr = peek_ptr((base + UI_HUD_MGR) as u64)?;
+    let entries = peek::<u64>(mgr + 0x20)?;
+    let count = usize::from(peek::<u16>(mgr + 0x28)?);
+    ((1..=4096).contains(&count) && ptr_ok(entries)).then_some((entries, count))
 }
 
-unsafe fn hud_comp_visible(base: usize, entries: u64, count: usize, hash: u32) -> Option<bool> {
+fn hud_comp_visible(base: usize, entries: u64, count: usize, hash: u32) -> Option<bool> {
     let (mut lo, mut hi) = (0usize, count);
     while lo < hi {
         let mid = lo + (hi - lo) / 2;
         let entry = entries + (mid * 16) as u64;
-        let entry_hash = unsafe { (entry as *const u32).read_unaligned() };
-        match entry_hash.cmp(&hash) {
+        match peek::<u32>(entry)?.cmp(&hash) {
             std::cmp::Ordering::Less => lo = mid + 1,
             std::cmp::Ordering::Greater => hi = mid,
-            std::cmp::Ordering::Equal => unsafe {
-                let comp = ((entry + 8) as *const u64).read_unaligned();
-                if !ptr_ok(comp) {
+            std::cmp::Ordering::Equal => {
+                let comp = peek_ptr(entry + 8)?;
+                let vtbl = peek_ptr(comp)?;
+                if peek::<u64>(vtbl + 0x28)? != (base + HUD_STD_STATE_VFN) as u64 {
                     return None;
                 }
-                let vtbl = (comp as *const u64).read_unaligned();
-                if !ptr_ok(vtbl)
-                    || ((vtbl + 0x28) as *const u64).read_unaligned() != (base + HUD_STD_STATE_VFN) as u64
-                {
-                    return None;
-                }
-                if ((comp + 0x3a) as *const u8).read() != 2 || ((comp + 0x38) as *const u16).read_unaligned() != 0 {
+                if peek::<u8>(comp + 0x3a)? != 2 || peek::<u16>(comp + 0x38)? != 0 {
                     return Some(false);
                 }
-                let vis = ((comp + 0x34) as *const u32).read_unaligned();
+                let vis = peek::<u32>(comp + 0x34)?;
                 return Some((vis & 2) != 0 || (vis & 1) == 0);
-            },
+            }
         }
     }
     None
 }
 
-unsafe fn ecs_slot_with_size(
-    ent_idx: usize,
-    stride: usize,
-    map: u64,
-    pools: u64,
-    comp_id: usize,
-) -> Option<(u64, u64)> {
+fn ecs_slot_with_size(ent_idx: usize, stride: usize, map: u64, pools: u64, comp_id: usize) -> Option<(u64, u64)> {
     if ent_idx >= 0x1_0000
         || stride == 0
         || stride > 0x400
@@ -211,224 +220,194 @@ unsafe fn ecs_slot_with_size(
     {
         return None;
     }
-    unsafe {
-        let slot = (map as *const u16).add(ent_idx * stride + comp_id).read_unaligned();
-        if slot == 0xffff {
-            return None;
-        }
-        let pool_base = ((pools + (comp_id * 16) as u64) as *const u64).read_unaligned();
-        let elem_size = ((pools + (comp_id * 16 + 8) as u64) as *const u64).read_unaligned();
-        if !ptr_ok(pool_base) || !(1..=0x4_0000).contains(&elem_size) {
-            return None;
-        }
-        let comp = pool_base.checked_add(u64::from(slot).checked_mul(elem_size)?)?;
-        ptr_ok(comp).then_some((comp, elem_size))
+    let slot = peek::<u16>(map + ((ent_idx * stride + comp_id) * 2) as u64)?;
+    if slot == 0xffff {
+        return None;
     }
+    let pool_base = peek::<u64>(pools + (comp_id * 16) as u64)?;
+    let elem_size = peek::<u64>(pools + (comp_id * 16 + 8) as u64)?;
+    if !ptr_ok(pool_base) || !(1..=0x4_0000).contains(&elem_size) {
+        return None;
+    }
+    let comp = pool_base.checked_add(u64::from(slot).checked_mul(elem_size)?)?;
+    ptr_ok(comp).then_some((comp, elem_size))
 }
 
-unsafe fn ped_comp_with_size(base: usize, ped_handle: u32, comp_id: usize) -> Option<(u64, u64)> {
+fn ped_comp_with_size(base: usize, ped_handle: u32, comp_id: usize) -> Option<(u64, u64)> {
     if (ped_handle & 0x003e_0000) != 0x0006_0000 {
         return None;
     }
-    unsafe {
-        let stride = ((base + PED_COMP_STRIDE) as *const u32).read_unaligned() as usize;
-        let map = ((base + PED_COMP_MAP) as *const u64).read_unaligned();
-        let pools = ((base + PED_COMP_POOLS) as *const u64).read_unaligned();
-        ecs_slot_with_size((ped_handle & INVALID_HANDLE_IDX) as usize, stride, map, pools, comp_id)
-    }
+    let stride = image::<u32>(base, PED_COMP_STRIDE)? as usize;
+    let map = image::<u64>(base, PED_COMP_MAP)?;
+    let pools = image::<u64>(base, PED_COMP_POOLS)?;
+    ecs_slot_with_size((ped_handle & INVALID_HANDLE_IDX) as usize, stride, map, pools, comp_id)
 }
 
-unsafe fn ped_from_pool_ref(base: usize, ped_ref: u32) -> Option<u64> {
+fn ped_from_pool_ref(base: usize, ped_ref: u32) -> Option<u64> {
     let idx = ped_ref & INVALID_HANDLE_IDX;
     if idx == INVALID_HANDLE_IDX {
         return None;
     }
-    unsafe {
-        let mut pool = ((base + PED_POOL) as *const u64).read_unaligned();
-        if !ptr_ok(pool) {
-            pool = ((base + ENTITY_POOL_PED) as *const u64).read_unaligned();
-        }
-        if !ptr_ok(pool) {
-            return None;
-        }
-        let storage = (pool as *const u64).read_unaligned();
-        let elem_size = u64::from(((pool + 0x08) as *const u32).read_unaligned());
-        let flags_ptr = ((pool + 0x28) as *const u64).read_unaligned();
-        let occ_mask = ((pool + 0x30) as *const u32).read_unaligned();
-        if !ptr_ok(storage)
-            || !ptr_ok(flags_ptr)
-            || occ_mask == 0
-            || !(1..=0x4_0000).contains(&elem_size)
-        {
-            return None;
-        }
-        let flag = ((flags_ptr + u64::from(idx) * 4) as *const u32).read_unaligned();
-        if (flag & occ_mask) != occ_mask || (flag & 0x07fe_0000) != (ped_ref & 0xfffe_0000) {
-            return None;
-        }
-        let ped = storage.checked_add(u64::from(idx).checked_mul(elem_size)?)?;
-        (ptr_ok(ped) && ((ped + 0x30) as *const u8).read() == ENTITY_TYPE_PED).then_some(ped)
+    let pool = peek_ptr((base + PED_POOL) as u64).or_else(|| peek_ptr((base + ENTITY_POOL_PED) as u64))?;
+    let storage = peek::<u64>(pool)?;
+    let elem_size = u64::from(peek::<u32>(pool + 0x08)?);
+    let flags_ptr = peek::<u64>(pool + 0x28)?;
+    let occ_mask = peek::<u32>(pool + 0x30)?;
+    if !ptr_ok(storage) || !ptr_ok(flags_ptr) || occ_mask == 0 || !(1..=0x4_0000).contains(&elem_size) {
+        return None;
     }
+    let flag = peek::<u32>(flags_ptr + u64::from(idx) * 4)?;
+    if (flag & occ_mask) != occ_mask || (flag & 0x07fe_0000) != (ped_ref & 0xfffe_0000) {
+        return None;
+    }
+    let ped = storage.checked_add(u64::from(idx).checked_mul(elem_size)?)?;
+    (ptr_ok(ped) && peek::<u8>(ped + 0x30)? == ENTITY_TYPE_PED).then_some(ped)
 }
 
-unsafe fn vehicle_ped_is_in(base: usize, player: u64, ped_handle: u32) -> Option<u64> {
-    unsafe {
-        if ((player + 0x30) as *const u8).read() != ENTITY_TYPE_PED {
-            return None;
-        }
-        if let Some((comp, _)) = ped_comp_with_size(base, ped_handle, PED_COMP_VEHICLE) {
-            let flags = ((comp + 0x10) as *const u32).read_unaligned();
-            let veh = ((comp + 0x898) as *const u64).read_unaligned();
-            if flags & PED_IN_VEHICLE_BIT != 0
-                && ptr_ok(veh)
-                && ((veh + 0x30) as *const u8).read() == ENTITY_TYPE_VEHICLE
-            {
-                return Some(veh);
-            }
-        }
-        if let Some((comp, _)) = ped_comp_with_size(base, ped_handle, PED_COMP_VEH_ALT)
-            && ((comp + 0xdb2) as *const u8).read() & 1 != 0
-        {
-            let veh = ((comp + 0xda0) as *const u64).read_unaligned();
-            if ptr_ok(veh) && ((veh + 0x30) as *const u8).read() == ENTITY_TYPE_VEHICLE {
-                return Some(veh);
-            }
-        }
-        None
-    }
+fn is_vehicle(veh: u64) -> bool {
+    ptr_ok(veh) && peek::<u8>(veh + 0x30) == Some(ENTITY_TYPE_VEHICLE)
 }
 
-unsafe fn is_driver_of(base: usize, veh: u64, player: u64) -> bool {
-    unsafe {
-        let veh_handle = ((veh + 0x9c) as *const u32).read_unaligned();
-        if (veh_handle & 0x003e_0000) != 0x0004_0000 {
-            return false;
-        }
-        let ent_idx = (veh_handle & INVALID_HANDLE_IDX) as usize;
-        let type_idx = ((veh_handle >> 17) & 0x1f) as usize;
-        let reg = base + GLOBAL_COMP_REGISTRY + type_idx * GLOBAL_COMP_REG_STRIDE;
-        let stride = ((reg + 0x14) as *const u32).read_unaligned() as usize;
-        let comp_slot = ((reg + VEH_SEAT_COMP_SLOT_OFF) as *const u8).read() as usize;
-        if comp_slot == 0xff {
-            return false;
-        }
-        let map = ((reg + 0x20) as *const u64).read_unaligned();
-        let pools = ((reg + 0x30) as *const u64).read_unaligned();
-        let Some((seat_comp, _)) = ecs_slot_with_size(ent_idx, stride, map, pools, comp_slot) else {
-            return false;
-        };
-        let seat_mgr = seat_comp + 0x40;
-        let driver_seat = (seat_mgr as *const u8).read() as usize;
-        if driver_seat > 0x0f {
-            return false;
-        }
-        let ped_ref = ((seat_mgr + 0x44 + (driver_seat * 4) as u64) as *const u32).read_unaligned();
-        ped_from_pool_ref(base, ped_ref) == Some(player)
+fn vehicle_ped_is_in(base: usize, player: u64, ped_handle: u32) -> Option<u64> {
+    if peek::<u8>(player + 0x30)? != ENTITY_TYPE_PED {
+        return None;
     }
+    if let Some((comp, _)) = ped_comp_with_size(base, ped_handle, PED_COMP_VEHICLE)
+        && let (Some(flags), Some(veh)) = (peek::<u32>(comp + 0x10), peek::<u64>(comp + 0x898))
+        && flags & PED_IN_VEHICLE_BIT != 0
+        && is_vehicle(veh)
+    {
+        return Some(veh);
+    }
+    if let Some((comp, _)) = ped_comp_with_size(base, ped_handle, PED_COMP_VEH_ALT)
+        && peek::<u8>(comp + 0xdb2).is_some_and(|b| b & 1 != 0)
+        && let Some(veh) = peek::<u64>(comp + 0xda0)
+        && is_vehicle(veh)
+    {
+        return Some(veh);
+    }
+    None
 }
 
-unsafe fn is_wheelchair_veh(base: usize, veh: u64) -> bool {
+fn is_driver_of(base: usize, veh: u64, player: u64) -> Option<bool> {
+    let veh_handle = peek::<u32>(veh + 0x9c)?;
+    if (veh_handle & 0x003e_0000) != 0x0004_0000 {
+        return Some(false);
+    }
+    let ent_idx = (veh_handle & INVALID_HANDLE_IDX) as usize;
+    let type_idx = ((veh_handle >> 17) & 0x1f) as usize;
+    let reg = (base + GLOBAL_COMP_REGISTRY + type_idx * GLOBAL_COMP_REG_STRIDE) as u64;
+    let stride = peek::<u32>(reg + 0x14)? as usize;
+    let comp_slot = usize::from(peek::<u8>(reg + VEH_SEAT_COMP_SLOT_OFF as u64)?);
+    if comp_slot == 0xff {
+        return Some(false);
+    }
+    let map = peek::<u64>(reg + 0x20)?;
+    let pools = peek::<u64>(reg + 0x30)?;
+    let (seat_comp, _) = ecs_slot_with_size(ent_idx, stride, map, pools, comp_slot)?;
+    let seat_mgr = seat_comp + 0x40;
+    let driver_seat = u64::from(peek::<u8>(seat_mgr)?);
+    if driver_seat > 0x0f {
+        return Some(false);
+    }
+    let ped_ref = peek::<u32>(seat_mgr + 0x44 + driver_seat * 4)?;
+    Some(ped_from_pool_ref(base, ped_ref) == Some(player))
+}
+
+fn is_wheelchair_veh(base: usize, veh: u64) -> Option<bool> {
     let veh = veh & !0x0f;
     if !ptr_ok(veh) {
-        return false;
+        return Some(false);
     }
-    unsafe {
-        let veh_handle = ((veh + 0x9c) as *const u32).read_unaligned();
-        if (veh_handle & 0x003e_0000) != 0x0004_0000 {
-            return false;
-        }
-        let ent_idx = (veh_handle & INVALID_HANDLE_IDX) as usize;
-        let stride = ((base + VEH_COMP_STRIDE) as *const u32).read_unaligned() as usize;
-        let map = ((base + VEH_COMP_MAP) as *const u64).read_unaligned();
-        let pools = ((base + VEH_COMP_POOLS) as *const u64).read_unaligned();
-        let Some((comp, elem_size)) = ecs_slot_with_size(ent_idx, stride, map, pools, VEH_COMP_TAGS) else {
-            return false;
-        };
-        let mgr = ((base + VEH_TAG_MGR) as *const u64).read_unaligned();
-        if !ptr_ok(mgr) {
-            return false;
-        }
-        let table = ((mgr + 0x10) as *const u64).read_unaligned();
-        let limit = ((mgr + 0x3c) as *const i32).read_unaligned();
-        if !ptr_ok(table) || limit <= 0 {
-            return false;
-        }
-        let count = ((table + 0x14) as *const u32).read_unaligned();
-        let hashes = ((table + 0x18) as *const u64).read_unaligned();
-        if count == 0 || count > 8192 || !ptr_ok(hashes) {
-            return false;
-        }
-        let max_bits = (limit as u32).min(4096);
-        let Some(bit) = (0..count).find(|&i| {
-            ((hashes + u64::from(i) * 4) as *const u32).read_unaligned() == VEH_TAG_WHEELCHAIR
-        }) else {
-            return false;
-        };
-        if bit >= max_bits {
-            return false;
-        }
-        let word_off = VEH_TAGS_BITSET_OFF + u64::from(bit >> 5) * 4;
-        if word_off.checked_add(4).is_none_or(|end| end > elem_size) {
-            return false;
-        }
-        let word = ((comp + word_off) as *const u32).read_unaligned();
-        (word >> (bit & 31)) & 1 != 0
+    let veh_handle = peek::<u32>(veh + 0x9c)?;
+    if (veh_handle & 0x003e_0000) != 0x0004_0000 {
+        return Some(false);
     }
+    let ent_idx = (veh_handle & INVALID_HANDLE_IDX) as usize;
+    let stride = image::<u32>(base, VEH_COMP_STRIDE)? as usize;
+    let map = image::<u64>(base, VEH_COMP_MAP)?;
+    let pools = image::<u64>(base, VEH_COMP_POOLS)?;
+    let (comp, elem_size) = ecs_slot_with_size(ent_idx, stride, map, pools, VEH_COMP_TAGS)?;
+    let mgr = peek_ptr((base + VEH_TAG_MGR) as u64)?;
+    let table = peek::<u64>(mgr + 0x10)?;
+    let limit = peek::<i32>(mgr + 0x3c)?;
+    if !ptr_ok(table) || limit <= 0 {
+        return Some(false);
+    }
+    let count = peek::<u32>(table + 0x14)?;
+    let hashes = peek::<u64>(table + 0x18)?;
+    if count == 0 || count > 8192 || !ptr_ok(hashes) {
+        return Some(false);
+    }
+    let max_bits = (limit as u32).min(4096);
+    let mut bit = None;
+    for i in 0..count {
+        if peek::<u32>(hashes + u64::from(i) * 4)? == VEH_TAG_WHEELCHAIR {
+            bit = Some(i);
+            break;
+        }
+    }
+    let Some(bit) = bit.filter(|&b| b < max_bits) else {
+        return Some(false);
+    };
+    let word_off = VEH_TAGS_BITSET_OFF + u64::from(bit >> 5) * 4;
+    if word_off.checked_add(4).is_none_or(|end| end > elem_size) {
+        return Some(false);
+    }
+    let word = peek::<u32>(comp + word_off)?;
+    Some((word >> (bit & 31)) & 1 != 0)
 }
 
-unsafe fn in_driving_seat_in(base: usize) -> bool {
-    unsafe {
-        let player = ((base + LOCAL_PLAYER) as *const u64).read_unaligned();
-        if !ptr_ok(player) {
-            return false;
-        }
-        let handle = ((player + 0x9c) as *const u32).read_unaligned();
-        let Some(veh) = vehicle_ped_is_in(base, player, handle) else {
-            return false;
-        };
-        if !is_driver_of(base, veh, player) || is_wheelchair_veh(base, veh) {
-            return false;
-        }
-        let model = ((veh + 0x20) as *const u64).read_unaligned();
-        if ptr_ok(model) && (((model + 0x99) as *const u8).read() & MODEL_TYPE_MASK) == MODEL_TYPE_VEHICLE {
-            let vt = ((model + VEH_MODEL_TYPE_OFF) as *const u32).read_unaligned();
-            let _ = (VEH_TYPE_AIRCRAFT_MASK, VEH_TYPE_BOAT_MASK, vt);
-        }
-        true
-    }
+fn in_driving_seat_in(base: usize) -> Option<bool> {
+    let player = peek_ptr((base + LOCAL_PLAYER) as u64)?;
+    let handle = peek::<u32>(player + 0x9c)?;
+    let Some(veh) = vehicle_ped_is_in(base, player, handle) else {
+        return Some(false);
+    };
+    // Wheelchairs count as passenger seats; if that can't be read, assume not.
+    Some(is_driver_of(base, veh, player)? && !is_wheelchair_veh(base, veh).unwrap_or(false))
 }
 
-unsafe fn holding_weapon_in(base: usize) -> bool {
-    unsafe {
-        let player = ((base + LOCAL_PLAYER) as *const u64).read_unaligned();
-        if !ptr_ok(player) || ((player + 0x30) as *const u8).read() != ENTITY_TYPE_PED {
-            return false;
+fn holding_weapon_in(base: usize) -> Option<bool> {
+    let player = peek_ptr((base + LOCAL_PLAYER) as u64)?;
+    if peek::<u8>(player + 0x30)? != ENTITY_TYPE_PED {
+        return Some(false);
+    }
+    let ped_handle = peek::<u32>(player + 0x9c)?;
+    let (comp, elem_size) = ped_comp_with_size(base, ped_handle, PED_COMP_WEAPON_EQUIP)?;
+    if elem_size < 0x98 {
+        return Some(false);
+    }
+    let slot = peek_ptr(comp + 0x90)?;
+    let obj = peek_ptr(slot + 0x20)?;
+    let item = peek_ptr(obj + 0x28)?;
+    let hash = peek::<u32>(item + 0x20)?;
+    if hash == 0 || hash == WEAPON_UNARMED {
+        return Some(false);
+    }
+    let unarmed_flag = peek_ptr(item + 0x10)
+        .and_then(|cwi| peek::<u8>(cwi + 0x351))
+        .is_some_and(|b| b & 0x80 != 0);
+    Some(!unarmed_flag)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree};
+
+    #[test]
+    fn peek_reads_live_memory_and_survives_freed_memory() {
+        unsafe {
+            let page = VirtualAlloc(std::ptr::null(), 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+            assert!(!page.is_null());
+            page.cast::<u64>().write(0x1234_5678_9abc_def0);
+            let addr = page as u64;
+            assert_eq!(peek::<u64>(addr), Some(0x1234_5678_9abc_def0));
+            VirtualFree(page, 0, MEM_RELEASE);
+            // A raw read here would crash the game; peek just reports failure.
+            assert_eq!(peek::<u64>(addr), None);
+            assert_eq!(peek::<u8>(0), None);
         }
-        let ped_handle = ((player + 0x9c) as *const u32).read_unaligned();
-        let Some((comp, elem_size)) = ped_comp_with_size(base, ped_handle, PED_COMP_WEAPON_EQUIP) else {
-            return false;
-        };
-        if elem_size < 0x98 {
-            return false;
-        }
-        let slot = ((comp + 0x90) as *const u64).read_unaligned();
-        if !ptr_ok(slot) {
-            return false;
-        }
-        let obj = ((slot + 0x20) as *const u64).read_unaligned();
-        if !ptr_ok(obj) {
-            return false;
-        }
-        let item = ((obj + 0x28) as *const u64).read_unaligned();
-        if !ptr_ok(item) {
-            return false;
-        }
-        let hash = ((item + 0x20) as *const u32).read_unaligned();
-        if hash == 0 || hash == WEAPON_UNARMED {
-            return false;
-        }
-        let cwi = ((item + 0x10) as *const u64).read_unaligned();
-        let unarmed_flag = ptr_ok(cwi) && (((cwi + 0x351) as *const u8).read() & 0x80) != 0;
-        !unarmed_flag
     }
 }

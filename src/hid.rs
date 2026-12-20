@@ -26,6 +26,7 @@ use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, GetOverlap
 use windows_sys::Win32::System::Threading::CreateEventW;
 
 use crate::config;
+use crate::input;
 use crate::gyro::{self, ImuCalibration, Motion, Sony, Tracker};
 use crate::steering;
 use crate::touchpad;
@@ -153,7 +154,7 @@ fn scan() {
             .is_err()
         {
             steering::forget(id);
-    PADS.lock().unwrap_or_else(PoisonError::into_inner).retain(|p| p.id != id);
+            PADS.lock().unwrap_or_else(PoisonError::into_inner).retain(|p| p.id != id);
             unsafe { CloseHandle(handle) };
         }
     }
@@ -219,7 +220,8 @@ fn read_loop(
                     let _ = feature(handle, kind.full_reports_feature(), &mut feat);
                 }
             }
-            if let Some((l2, r3)) = parse_l2_r3(kind, report, bluetooth) {
+            if let Some(ParsedButtons { l2, r3, menu }) = parse_buttons(kind, report, bluetooth) {
+                input::publish(input::Source::Hid, id, menu);
                 let rev = config::revision();
                 if rev != last_rev {
                     last_rev = rev;
@@ -251,12 +253,20 @@ fn read_loop(
         unsafe { CloseHandle(event) };
     }
     steering::forget(id);
+    input::forget(input::Source::Hid, id);
     PADS.lock().unwrap_or_else(PoisonError::into_inner).retain(|p| p.id != id);
     unsafe { CloseHandle(handle) };
     tracing::info!(pad = kind.name(), bluetooth, "GyroAim disconnected Sony HID pad");
 }
 
-fn parse_l2_r3(pad: Sony, report: &[u8], bluetooth: bool) -> Option<(f32, bool)> {
+struct ParsedButtons {
+    l2: f32,
+    r3: bool,
+    /// Menu navigation buttons (see [`input`]).
+    menu: u32,
+}
+
+fn parse_buttons(pad: Sony, report: &[u8], bluetooth: bool) -> Option<ParsedButtons> {
     let report_id = *report.first()?;
     let (triggers, buttons) = match (pad, report_id, bluetooth) {
         (Sony::DualSense, 0x01, false) => (5, 8),
@@ -272,7 +282,8 @@ fn parse_l2_r3(pad: Sony, report: &[u8], bluetooth: bool) -> Option<(f32, bool)>
     let l2 = f32::from(report[triggers]) / 255.0;
     let r3 = (report[buttons + 1] & 0x80) != 0;
     let _ = gyro::RIGHT_STICK_BUTTON;
-    Some((l2, r3))
+    let menu = input::from_sony(report[buttons], report[buttons + 1]);
+    Some(ParsedButtons { l2, r3, menu })
 }
 
 fn feature(handle: HANDLE, id: u8, buffer: &mut [u8]) -> bool {

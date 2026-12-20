@@ -188,6 +188,8 @@ pub struct Settings {
     pub steering_lock_deg: f32,
     /// Virtual-key code to toggle the live settings menu (`None` = disabled). Default: `VK_F4` (`0x73`).
     pub menu_vk: Option<u32>,
+    /// Check GitHub once per session for a newer GyroAim release.
+    pub check_updates: bool,
 }
 
 static LIVE_SETTINGS: LazyLock<RwLock<Settings>> = LazyLock::new(|| RwLock::new(Settings::default()));
@@ -297,6 +299,7 @@ impl Default for Settings {
             steering_deadzone_deg: DEFAULT_STEERING_DEADZONE_DEG,
             steering_lock_deg: DEFAULT_STEERING_LOCK_DEG,
             menu_vk: Some(DEFAULT_MENU_VK),
+            check_updates: true,
         }
     }
 }
@@ -313,60 +316,90 @@ impl Settings {
         loaded
     }
 
+    /// Saves to `GyroAim.ini`, editing the existing file in place.
     pub fn save(&self, ini_path: &Path) -> std::io::Result<()> {
-        let sx = (self.gain_x * 100.0).round() as i32;
-        let invert_y = self.gain_y < 0.0;
-        let sy = (self.gain_y.abs() * 100.0).round() as i32;
-        let content = format!(
-            "# GyroAim configuration (place beside GyroAim.dll in VODKA's mods/ folder).\n\
-             # Environment variables LARP_DS_GYRO_* override values in this file when set.\n\
-             # Press {} in-game to open the live settings menu (Shift+{} reloads this file).\n\
-             \n\
-             [gyro]\n\
-             enabled = {}\n\
-             menu_key = {}\n\
-             sensitivity_x = {}\n\
-             sensitivity_y = {}\n\
-             invert_y = {}\n\
-             activation = {}\n\
-             driving = {}\n\
-             space = {}\n\
-             smoothing_ms = {:.1}\n\
-             tightening_dps = {:.1}\n\
-             deadzone_dps = {:.1}\n\
-             accel = {:.2}\n\
-             accel_min_dps = {:.1}\n\
-             accel_max_dps = {:.1}\n\
-             auto_calibrate = {}\n\
-             touch_gate = {}\n\
-             steering = {}\n\
-             steering_sensitivity = {:.2}\n\
-             steering_deadzone_deg = {:.1}\n\
-             steering_lock_deg = {:.1}\n",
-            format_vk(self.menu_vk),
-            format_vk(self.menu_vk),
-            self.enabled,
-            format_vk(self.menu_vk),
-            sx,
-            sy,
-            invert_y,
-            self.activation.as_str(),
-            self.driving.as_str(),
-            self.space.as_str(),
-            self.smoothing_ms,
-            self.tightening_dps,
-            self.deadzone_dps,
-            self.accel_max,
-            self.accel_min_dps,
-            self.accel_max_dps,
-            self.auto_calibrate,
-            self.touch_gate,
-            self.steering,
-            self.steering_sensitivity,
-            self.steering_deadzone_deg,
-            self.steering_lock_deg,
+        let existing = std::fs::read_to_string(ini_path).unwrap_or_else(|_| DEFAULT_INI.to_string());
+        std::fs::write(ini_path, self.render_ini(&existing, |k| std::env::var(k).ok()))
+    }
+
+    /// Writes these settings into `existing` INI text. Values are replaced in
+    /// place, so comments, ordering and unknown keys survive; missing keys are
+    /// appended. A setting that only differs from the file because a
+    /// `LARP_DS_GYRO_*` environment variable overrides it keeps the file's
+    /// value, so a temporary override never gets saved permanently.
+    pub fn render_ini(&self, existing: &str, env: impl Fn(&str) -> Option<String>) -> String {
+        let file = Self::parse_with_env(existing, |_| None);
+        let loaded = Self::parse_with_env(existing, env);
+        let mut out = *self;
+        macro_rules! keep_file_value {
+            ($($field:ident),* $(,)?) => {$(
+                if self.$field == loaded.$field && loaded.$field != file.$field {
+                    out.$field = file.$field;
+                }
+            )*};
+        }
+        keep_file_value!(
+            enabled, gain_x, gain_y, smoothing_ms, tightening_dps, deadzone_dps, accel_max,
+            accel_min_dps, accel_max_dps, activation, space, driving, auto_calibrate, touch_gate,
+            steering, steering_sensitivity, steering_deadzone_deg, steering_lock_deg, menu_vk,
+            check_updates,
         );
-        std::fs::write(ini_path, content)
+
+        let values = out.ini_values();
+        let mut written = vec![false; values.len()];
+        let mut text = String::with_capacity(existing.len() + 256);
+        for line in existing.lines() {
+            let trimmed = line.trim_start();
+            let entry = (!trimmed.starts_with(['#', ';', '['])).then(|| trimmed.split_once('=')).flatten();
+            let known = entry.and_then(|(key, rest)| {
+                let key = key.trim().to_ascii_lowercase();
+                values.iter().position(|(name, _)| *name == key).map(|i| (i, rest))
+            });
+            match known {
+                Some((i, rest)) => {
+                    let indent = &line[..line.len() - trimmed.len()];
+                    let comment = rest.find('#').map(|at| format!("  {}", &rest[at..])).unwrap_or_default();
+                    text.push_str(&format!("{indent}{} = {}{comment}\n", values[i].0, values[i].1));
+                    written[i] = true;
+                }
+                None => {
+                    text.push_str(line);
+                    text.push('\n');
+                }
+            }
+        }
+        for ((name, value), done) in values.iter().zip(&written) {
+            if !done {
+                text.push_str(&format!("{name} = {value}\n"));
+            }
+        }
+        text
+    }
+
+    fn ini_values(&self) -> Vec<(&'static str, String)> {
+        vec![
+            ("enabled", self.enabled.to_string()),
+            ("menu_key", format_vk(self.menu_vk)),
+            ("check_updates", self.check_updates.to_string()),
+            ("sensitivity_x", ((self.gain_x * 100.0).round() as i32).to_string()),
+            ("sensitivity_y", ((self.gain_y.abs() * 100.0).round() as i32).to_string()),
+            ("invert_y", (self.gain_y < 0.0).to_string()),
+            ("activation", self.activation.as_str().to_string()),
+            ("driving", self.driving.as_str().to_string()),
+            ("space", self.space.as_str().to_string()),
+            ("smoothing_ms", format!("{:.1}", self.smoothing_ms)),
+            ("tightening_dps", format!("{:.1}", self.tightening_dps)),
+            ("deadzone_dps", format!("{:.1}", self.deadzone_dps)),
+            ("accel", format!("{:.2}", self.accel_max)),
+            ("accel_min_dps", format!("{:.1}", self.accel_min_dps)),
+            ("accel_max_dps", format!("{:.1}", self.accel_max_dps)),
+            ("auto_calibrate", self.auto_calibrate.to_string()),
+            ("touch_gate", self.touch_gate.to_string()),
+            ("steering", self.steering.to_string()),
+            ("steering_sensitivity", format!("{:.2}", self.steering_sensitivity)),
+            ("steering_deadzone_deg", format!("{:.1}", self.steering_deadzone_deg)),
+            ("steering_lock_deg", format!("{:.1}", self.steering_lock_deg)),
+        ]
     }
 
     pub fn parse_with_env(ini: &str, env: impl Fn(&str) -> Option<String>) -> Self {
@@ -424,6 +457,7 @@ impl Settings {
         let menu_vk = get("menu_key", "LARP_DS_GYRO_MENU_KEY")
             .map(|v| parse_vk(&v))
             .unwrap_or(Some(DEFAULT_MENU_VK));
+        let check_updates = get_bool("check_updates", "LARP_DS_GYRO_UPDATES", true);
 
         Self {
             enabled,
@@ -445,6 +479,7 @@ impl Settings {
             steering_deadzone_deg,
             steering_lock_deg,
             menu_vk,
+            check_updates,
         }
     }
 
@@ -547,5 +582,36 @@ mod tests {
     fn default_ini_example_is_valid() {
         let s = Settings::parse_with_env(DEFAULT_INI, |_| None);
         assert_eq!(s, Settings::default());
+    }
+
+    #[test]
+    fn saving_keeps_comments_and_never_persists_env_overrides() {
+        let ini = "# my notes\n[gyro]\nsensitivity_x = 150   # tuned for sniping\nsmoothing_ms = 10\ncustom_thing = 1\n";
+        let env = |k: &str| (k == "LARP_DS_GYRO_SMOOTHING").then(|| "40".to_string());
+        let mut live = Settings::parse_with_env(ini, env);
+        assert_eq!(live.smoothing_ms, 40.0);
+        // The user changes horizontal sens in the menu; smoothing is untouched.
+        live.gain_x = 1.75;
+        let saved = live.render_ini(ini, env);
+        assert!(saved.starts_with("# my notes\n[gyro]\n"));
+        assert!(saved.contains("sensitivity_x = 175  # tuned for sniping\n"));
+        assert!(saved.contains("custom_thing = 1\n"));
+        // The env override (40) is not written; the file value stays.
+        assert!(saved.contains("smoothing_ms = 10.0\n"));
+        // Keys missing from the file are appended.
+        assert!(saved.contains("check_updates = true\n"));
+        let reread = Settings::parse_with_env(&saved, |_| None);
+        assert_eq!(reread.gain_x, 1.75);
+        assert_eq!(reread.smoothing_ms, 10.0);
+        // Changing the overridden setting itself in the menu does save it.
+        live.smoothing_ms = 20.0;
+        assert!(live.render_ini(ini, env).contains("smoothing_ms = 20.0\n"));
+    }
+
+    #[test]
+    fn saving_the_default_file_round_trips() {
+        let saved = Settings::default().render_ini(DEFAULT_INI, |_| None);
+        assert_eq!(Settings::parse_with_env(&saved, |_| None), Settings::default());
+        assert_eq!(saved.lines().filter(|l| l.starts_with('#')).count(), DEFAULT_INI.lines().filter(|l| l.starts_with('#')).count());
     }
 }

@@ -11,10 +11,12 @@ pub mod game;
 pub mod gyro;
 pub mod hid;
 pub mod hook;
+pub mod input;
 pub mod menu;
 pub mod sdl;
 pub mod steering;
 pub mod touchpad;
+pub mod update;
 
 use std::ffi::c_void;
 use std::path::PathBuf;
@@ -72,8 +74,12 @@ fn init(module_raw: usize) {
     menu::start();
     hid::start();
     sdl::start();
+    update::start();
     if !settings.enabled {
-        tracing::info!("{NAME} started disabled (press {} to enable live)", config::format_vk(settings.menu_vk));
+        tracing::info!(
+            "{NAME} started disabled (press {} or RB + D-pad down to enable live)",
+            config::format_vk(settings.menu_vk)
+        );
     }
 
     match hook::wait_and_install() {
@@ -87,9 +93,15 @@ fn init(module_raw: usize) {
         }
     }
 
-    steering::install_xinput_hook();
+    // The game may load XInput after the camera hook is in: keep trying.
+    let mut xinput_hooked = steering::install_xinput_hook();
+    let mut last_xinput_try = std::time::Instant::now();
 
     loop {
+        if !xinput_hooked && last_xinput_try.elapsed() >= Duration::from_secs(2) {
+            last_xinput_try = std::time::Instant::now();
+            xinput_hooked = steering::install_xinput_hook();
+        }
         let cur = config::current();
         let (driving, blocked) = game::refresh_context();
         steering::update_context(cur.steering, driving, blocked, std::time::Instant::now());

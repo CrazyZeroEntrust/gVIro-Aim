@@ -20,9 +20,11 @@ Drop `GyroAim.dll` into VODKA's `mods\` folder — no custom `vodka.exe` fork or
   - On foot & passenger seats (including wheelchairs): `l2_hold` (default), `weapon`, `l2_or_weapon`, or `always`
   - Driver / pilot seats: `r3_toggle` (default), `l2_hold`, or `off`
   - Automatically pauses during frontend, pause/shop menus, modals, and the radial weapon wheel
-- **In-game live settings shortcut (`F4` / `Shift+F4`):**
-  - Press **`F4`** (configurable via `menu_key`) to open the dark-themed live settings window — navigate with `↑`/`↓`, change with `←`/`→`/click/scroll, press `R` to reload, `Esc`/`F4` to close. Every change applies immediately and saves to `GyroAim.ini`.
+- **In-game live settings overlay (`F4` / **RB + D-pad down** / `Shift+F4`):**
+  - Press **`F4`** (configurable via `menu_key`) or **RB + D-pad down** on a controller (R1 + D-pad down on PlayStation pads) to open the settings overlay. It is drawn over the game itself — no separate window, taskbar button or focus change, so fullscreen games are not minimised.
+  - Keyboard: `↑`/`↓` select, `←`/`→`/`Enter` change, `R` reload, `Esc`/`F4` close. Controller: D-pad select/change, `A` change, `B` close. Mouse click/scroll also work. While it is open these inputs are held back from the game. Every change applies immediately and saves to `GyroAim.ini`.
   - Press **`Shift+F4`** to reload `GyroAim.ini` without restarting.
+- **Update notice:** once per session GyroAim asks GitHub for the latest release. If a newer one is out, a notice pops up at the top of the game for a few seconds and the overlay header shows it; press `U` / `Y` in the overlay to open the download page. Turn it off with `check_updates = false`.
 - **Advanced DualSense / DS4 features (ported from `joisful/vodka-dualsense`):**
   - **Touchpad-touch gating / ratcheting (`touch_gate`):** Only turn the camera while at least one finger touches the DualSense or DualShock 4 touchpad — lift your thumb to reposition cleanly
   - **Gravity-based gyro steering (`steering`):** Pitch-invariant tilt steering wheel while driving, with configurable sensitivity, deadzone, and lock angle; auto-recenters on vehicle entry and on a quick **two-finger touchpad tap**, and pauses gyro aiming while steering is live (injected via `xinput1_4.dll!XInputGetState` without patching game memory)
@@ -42,7 +44,8 @@ Environment variables `LARP_DS_GYRO_*` override values from `GyroAim.ini` when s
 | Key | Env override | Default | Description |
 |---|---|---|---|
 | `enabled` | `LARP_DS_GYRO` | `true` | Enable or disable gyro aiming |
-| `menu_key` | `LARP_DS_GYRO_MENU_KEY` | `F4` | Hotkey to toggle live settings menu (`Shift+<key>` reloads INI; `F1`–`F12`, `Insert`, `Home`, `End`, `PgUp`, `PgDn`, `ScrollLock`, `Pause`, `0x..`, `none`) |
+| `menu_key` | `LARP_DS_GYRO_MENU_KEY` | `F4` | Hotkey to toggle live settings menu (`Shift+<key>` reloads INI; `F1`–`F12`, `Insert`, `Home`, `End`, `PgUp`, `PgDn`, `ScrollLock`, `Pause`, `0x..`, `none`). RB + D-pad down always works on a controller |
+| `check_updates` | `LARP_DS_GYRO_UPDATES` | `true` | Check GitHub once per session for a newer GyroAim release |
 | `sensitivity_x` | `LARP_DS_GYRO_X` | `100` | Horizontal sensitivity (`1`–`300`%) |
 | `sensitivity_y` | `LARP_DS_GYRO_Y` | `100` | Vertical sensitivity (`1`–`300`%) |
 | `invert_y` | `LARP_DS_GYRO_INVERT_Y` | `false` | Invert vertical gyro axis |

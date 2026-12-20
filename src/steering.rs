@@ -31,6 +31,7 @@ type XInputGetStateFn = unsafe extern "system" fn(u32, *mut XInputState) -> u32;
 static ORIG_XINPUT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 #[repr(C)]
+#[derive(Default)]
 struct XInputGamepad {
     buttons: u16,
     left_trigger: u8,
@@ -42,6 +43,7 @@ struct XInputGamepad {
 }
 
 #[repr(C)]
+#[derive(Default)]
 struct XInputState {
     packet_number: u32,
     gamepad: XInputGamepad,
@@ -207,7 +209,20 @@ unsafe extern "system" fn xinput_get_state_detour(user_index: u32, state: *mut X
     }
     let orig: XInputGetStateFn = unsafe { std::mem::transmute(orig_addr) };
     let res = unsafe { orig(user_index, state) };
-    if res == 0 && user_index == 0 && !state.is_null() {
+    if res != 0 || state.is_null() {
+        return res;
+    }
+    if crate::menu::is_open() {
+        // The menu is driven with the D-pad / A / B: keep those presses (and
+        // the sticks) from also reaching the game. Flipping the top bit of the
+        // packet number makes the game re-read the real state once it closes.
+        unsafe {
+            (*state).packet_number ^= 0x8000_0000;
+            (*state).gamepad = XInputGamepad::default();
+        }
+        return res;
+    }
+    if user_index == 0 {
         let steer = current_value();
         if steer != 0.0 {
             let cur = unsafe { f32::from((*state).gamepad.thumb_lx) / 32767.0 };
@@ -220,38 +235,58 @@ unsafe extern "system" fn xinput_get_state_detour(user_index: u32, state: *mut X
     res
 }
 
-/// Hooks `xinput1_4.dll!XInputGetState` (when loaded) so gyro steering blends
-/// cleanly into the driver's left stick without patching game memory.
-pub fn install_xinput_hook() {
+fn loaded_xinput_get_state() -> Option<XInputGetStateFn> {
     unsafe {
-        let mut module = std::ptr::null_mut();
-        for name in [w!("xinput1_4.dll"), w!("xinput9_1_0.dll"), w!("xinput1_3.dll")] {
-            module = GetModuleHandleW(name);
-            if !module.is_null() {
-                break;
-            }
-        }
-        if module.is_null() {
-            tracing::debug!("No XInput DLL loaded; steering XInput hook skipped");
-            return;
-        }
-        let Some(target) = GetProcAddress(module, c"XInputGetState".as_ptr().cast()) else {
-            return;
-        };
-        match MinHook::create_hook(target as *mut c_void, xinput_get_state_detour as *const () as *mut c_void) {
+        let module = [w!("xinput1_4.dll"), w!("xinput9_1_0.dll"), w!("xinput1_3.dll")]
+            .into_iter()
+            .map(|name| GetModuleHandleW(name))
+            .find(|m| !m.is_null())?;
+        let target = GetProcAddress(module, c"XInputGetState".as_ptr().cast())?;
+        Some(std::mem::transmute::<unsafe extern "system" fn() -> isize, XInputGetStateFn>(target))
+    }
+}
+
+/// Reads one XInput slot's buttons without the menu masking or steering
+/// applied (`None` when no XInput DLL is loaded or the slot is empty).
+pub fn xinput_raw_buttons(user_index: u32) -> Option<u16> {
+    let orig_addr = ORIG_XINPUT.load(Ordering::Acquire);
+    let get: XInputGetStateFn = if orig_addr != 0 {
+        unsafe { std::mem::transmute::<usize, XInputGetStateFn>(orig_addr) }
+    } else {
+        loaded_xinput_get_state()?
+    };
+    let mut state = XInputState::default();
+    (unsafe { get(user_index, &mut state) } == 0).then_some(state.gamepad.buttons)
+}
+
+/// Hooks `xinput1_4.dll!XInputGetState` (when loaded) so gyro steering blends
+/// cleanly into the driver's left stick without patching game memory, and the
+/// menu can hold controller input back from the game while it is open.
+/// Returns `false` while no XInput DLL is loaded yet, so the caller can retry.
+pub fn install_xinput_hook() -> bool {
+    if ORIG_XINPUT.load(Ordering::Acquire) != 0 {
+        return true;
+    }
+    let Some(target) = loaded_xinput_get_state() else {
+        return false;
+    };
+    let target = target as *mut c_void;
+    unsafe {
+        match MinHook::create_hook(target, xinput_get_state_detour as *const () as *mut c_void) {
             Ok(orig) => {
                 ORIG_XINPUT.store(orig as usize, Ordering::Release);
-                if let Err(err) = MinHook::enable_hook(target as *mut c_void) {
-                    tracing::warn!(?err, "GyroAim failed to enable XInputGetState steering hook");
+                if let Err(err) = MinHook::enable_hook(target) {
+                    tracing::warn!(?err, "GyroAim failed to enable XInputGetState hook");
                 } else {
-                    tracing::info!("GyroAim hooked XInputGetState for gyro steering");
+                    tracing::info!("GyroAim hooked XInputGetState (gyro steering + menu input)");
                 }
             }
             Err(err) => {
-                tracing::warn!(?err, "GyroAim failed to create XInputGetState steering hook");
+                tracing::warn!(?err, "GyroAim failed to create XInputGetState hook");
             }
         }
     }
+    true
 }
 
 #[cfg(test)]

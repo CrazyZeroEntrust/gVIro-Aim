@@ -7,7 +7,12 @@ enabled = true
 
 # Hotkey to open the live settings menu (Shift+<key> reloads GyroAim.ini).
 # Accepts F1-F12, Insert, Home, End, PgUp, PgDn, ScrollLock, Pause, 0x.., or none.
+# On a controller, press RB + D-pad down (R1 + D-pad down on PlayStation pads).
 menu_key = F4
+
+# Check GitHub once per session for a newer GyroAim release (true / false).
+# When one is out, a notice pops up in-game and the settings menu shows it.
+check_updates = true
 
 # Horizontal and vertical sensitivity multiplier in percent (1 - 300)
 sensitivity_x = 100

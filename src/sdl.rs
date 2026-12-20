@@ -12,6 +12,7 @@ use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress
 use windows_sys::w;
 
 use crate::config;
+use crate::input;
 use crate::gyro::{ImuCalibration, Motion, Tracker};
 
 const SONY_VID: u16 = 0x054C;
@@ -20,6 +21,20 @@ const SDL_SENSOR_ACCEL: i32 = 1;
 const SDL_SENSOR_GYRO: i32 = 2;
 const SDL_GAMEPAD_BUTTON_RIGHT_STICK: i32 = 8;
 const SDL_GAMEPAD_AXIS_LEFT_TRIGGER: i32 = 4;
+
+/// `SDL_GamepadButton` values (positional, so `WEST` is X on an Xbox layout).
+const SDL_MENU_BUTTONS: [(i32, u32); 10] = [
+    (10, input::RB),    // RIGHT_SHOULDER
+    (0, input::A),      // SOUTH
+    (1, input::B),      // EAST
+    (2, input::X),      // WEST
+    (3, input::Y),      // NORTH
+    (4, input::VIEW),   // BACK
+    (11, input::UP),    // DPAD_UP
+    (12, input::DOWN),  // DPAD_DOWN
+    (13, input::LEFT),  // DPAD_LEFT
+    (14, input::RIGHT), // DPAD_RIGHT
+];
 
 struct SdlApi {
     init_sub_system: unsafe extern "C" fn(u32) -> bool,
@@ -98,6 +113,11 @@ pub fn start() {
                     };
                     let l2 = (unsafe { (api.get_axis)(pad.handle, SDL_GAMEPAD_AXIS_LEFT_TRIGGER) }.max(0) as f32 / 32767.0).clamp(0.0, 1.0);
                     let r3 = unsafe { (api.get_button)(pad.handle, SDL_GAMEPAD_BUTTON_RIGHT_STICK) };
+                    let menu = SDL_MENU_BUTTONS
+                        .iter()
+                        .filter(|(b, _)| unsafe { (api.get_button)(pad.handle, *b) })
+                        .fold(0, |acc, (_, ours)| acc | ours);
+                    input::publish(input::Source::Sdl, u64::from(pad.id), menu);
                     let motion = pad.tracker.sample_sdl_ts(gyro_rad, accel, 0, l2, r3, now);
                     Motion::record(&mut SDL_MOTION.lock().unwrap_or_else(PoisonError::into_inner), motion);
                 }
@@ -131,6 +151,7 @@ fn rescan(api: &SdlApi, pads: &mut Vec<SdlPad>) {
     pads.retain(|p| {
         let keep = ids.contains(&p.id);
         if !keep {
+            input::forget(input::Source::Sdl, u64::from(p.id));
             unsafe { (api.close_gamepad)(p.handle) };
         }
         keep
