@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use minhook::MinHook;
 use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows_sys::Win32::System::Memory::{
-    MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_GUARD, PAGE_NOACCESS, VirtualQuery,
+    MEM_COMMIT, MEM_IMAGE, MEMORY_BASIC_INFORMATION, PAGE_GUARD, PAGE_NOACCESS, VirtualQuery,
 };
 use windows_sys::w;
 
@@ -191,24 +191,44 @@ unsafe extern "C" {
 /// and `look_pull` entry, and installs the MinHook detour.
 pub fn wait_and_install() -> Result<usize, String> {
     let deadline = Instant::now() + Duration::from_secs(120);
-    let base = loop {
-        if let Some(b) = find_title_base() {
-            break b;
+    // The layer maps the game a moment after this starts and puts its own hooks
+    // on it right then: wait for the mapped image, then a little longer, so that
+    // this neither reads too early nor races the layer's own look_pull hook.
+    let settle = Duration::from_secs(2);
+    let mut seen: Option<(usize, Instant)> = None;
+    let mut last_err = String::new();
+    let (base, target) = loop {
+        match find_title_base() {
+            Some(b) if seen.is_some_and(|(at, _)| at == b) => {
+                let since = seen.map_or(Duration::ZERO, |(_, t)| t.elapsed());
+                if since >= settle {
+                    let target = b + LOOK_PULL_RVA;
+                    if !readable(target, LOOK_PULL_PROLOGUE.len()) {
+                        last_err = "look_pull RVA is not readable".into();
+                    } else {
+                        let bytes = unsafe { std::slice::from_raw_parts(target as *const u8, LOOK_PULL_PROLOGUE.len()) };
+                        let ok_entry = bytes == LOOK_PULL_PROLOGUE || bytes[0] == 0xE9 || (bytes[0] == 0xFF && bytes[1] == 0x25);
+                        if ok_entry {
+                            break (b, target);
+                        }
+                        last_err = format!("unexpected look_pull prologue: {bytes:02x?}");
+                    }
+                }
+            }
+            Some(b) => {
+                tracing::info!(base = format_args!("{b:#x}"), "GyroAim found the game image; hooking in {} s", settle.as_secs());
+                seen = Some((b, Instant::now()));
+            }
+            None => {}
         }
         if Instant::now() >= deadline {
+            if !last_err.is_empty() {
+                return Err(last_err);
+            }
             return Err("timed out waiting for GTA VI build 1.0.2.1 image".into());
         }
         std::thread::sleep(Duration::from_millis(250));
     };
-    let target = base + LOOK_PULL_RVA;
-    if !readable(target, LOOK_PULL_PROLOGUE.len()) {
-        return Err("look_pull RVA is not readable".into());
-    }
-    let bytes = unsafe { std::slice::from_raw_parts(target as *const u8, LOOK_PULL_PROLOGUE.len()) };
-    let ok_entry = bytes == LOOK_PULL_PROLOGUE || bytes[0] == 0xE9 || (bytes[0] == 0xFF && bytes[1] == 0x25);
-    if !ok_entry {
-        return Err(format!("unexpected look_pull prologue: {bytes:02x?}"));
-    }
     // SAFETY: verified build 1.0.2.1 target; module is pinned for process lifetime.
     unsafe {
         let orig = MinHook::create_hook(target as *mut c_void, look_pull_detour as *const () as *mut c_void)
@@ -256,7 +276,11 @@ fn scan_memory_for_title() -> Option<usize> {
         }
         let base = info.BaseAddress as usize;
         let next = base.saturating_add(info.RegionSize);
+        // Only a mapped image: a plain copy of the game file in memory (as the
+        // layer reads it before mapping it) has the same header but not the
+        // same layout.
         if info.State == MEM_COMMIT
+            && info.Type == MEM_IMAGE
             && info.Protect & (PAGE_NOACCESS | PAGE_GUARD) == 0
             && is_target_pe(base)
         {
