@@ -13,6 +13,7 @@ use windows_sys::w;
 
 use crate::config;
 use crate::input;
+use crate::remap;
 use crate::gyro::{ImuCalibration, Motion, Tracker};
 
 const SONY_VID: u16 = 0x054C;
@@ -21,6 +22,10 @@ const SDL_SENSOR_ACCEL: i32 = 1;
 const SDL_SENSOR_GYRO: i32 = 2;
 const SDL_GAMEPAD_BUTTON_RIGHT_STICK: i32 = 8;
 const SDL_GAMEPAD_AXIS_LEFT_TRIGGER: i32 = 4;
+/// SDL3 defines 26 gamepad buttons (0..=25): the standard 0..=14, then MISC1,
+/// the four paddles, TOUCHPAD and MISC2..MISC6. Which of them a Steam
+/// Controller's grips / trackpad clicks land on is logged on press.
+const SDL_BUTTON_SCAN: i32 = 26;
 
 /// `SDL_GamepadButton` values (positional, so `WEST` is X on an Xbox layout).
 const SDL_MENU_BUTTONS: [(i32, u32); 10] = [
@@ -49,6 +54,11 @@ struct SdlApi {
     has_sensor: unsafe extern "C" fn(*mut c_void, i32) -> bool,
     set_sensor_enabled: unsafe extern "C" fn(*mut c_void, i32, bool) -> bool,
     get_sensor_data: unsafe extern "C" fn(*mut c_void, i32, *mut f32, i32) -> bool,
+    get_product: Option<unsafe extern "C" fn(*mut c_void) -> u16>,
+    get_version: Option<unsafe extern "C" fn() -> i32>,
+    num_touchpads: Option<unsafe extern "C" fn(*mut c_void) -> i32>,
+    num_fingers: Option<unsafe extern "C" fn(*mut c_void, i32) -> i32>,
+    get_finger: Option<unsafe extern "C" fn(*mut c_void, i32, i32, *mut bool, *mut f32, *mut f32, *mut f32) -> bool>,
 }
 
 struct SdlPad {
@@ -56,6 +66,9 @@ struct SdlPad {
     handle: *mut c_void,
     tracker: Tracker,
     has_accel: bool,
+    touchpads: i32,
+    last_buttons: u32,
+    last_touch: u32,
 }
 
 static SDL_MOTION: LazyLock<Mutex<Option<Motion>>> = LazyLock::new(Mutex::default);
@@ -100,7 +113,22 @@ pub fn start() {
                     rescan(&api, &mut pads);
                 }
                 let now = Instant::now();
+                let (mut all_buttons, mut all_touch) = (0u32, 0u32);
                 for pad in &mut pads {
+                    // Raw buttons + touchpad contact for the remap layer (and probe log).
+                    let (buttons, touch) = read_extras(&api, pad);
+                    all_buttons |= buttons;
+                    all_touch |= touch;
+                    if buttons != pad.last_buttons || touch != pad.last_touch {
+                        tracing::info!(
+                            id = pad.id,
+                            buttons = %remap::describe_bits(buttons),
+                            touch = %remap::describe_bits(touch),
+                            "GyroAim SDL input changed (btnN / touchN names for GyroRemap.ini)"
+                        );
+                        pad.last_buttons = buttons;
+                        pad.last_touch = touch;
+                    }
                     let mut gyro_rad = [0.0f32; 3];
                     if !unsafe { (api.get_sensor_data)(pad.handle, SDL_SENSOR_GYRO, gyro_rad.as_mut_ptr(), 3) } {
                         continue;
@@ -121,6 +149,7 @@ pub fn start() {
                     let motion = pad.tracker.sample_sdl_ts(gyro_rad, accel, 0, l2, r3, now);
                     Motion::record(&mut SDL_MOTION.lock().unwrap_or_else(PoisonError::into_inner), motion);
                 }
+                remap::publish_sdl(all_buttons, all_touch);
                 std::thread::sleep(Duration::from_millis(4));
             }
         });
@@ -134,6 +163,30 @@ pub fn take_gyro() -> [f32; 2] {
         .as_mut()
         .map(|m| m.drain(now))
         .unwrap_or([0.0; 2])
+}
+
+/// Reads every SDL button bit plus per-touchpad finger contact for one pad.
+fn read_extras(api: &SdlApi, pad: &SdlPad) -> (u32, u32) {
+    let mut buttons = 0u32;
+    for b in 0..SDL_BUTTON_SCAN {
+        if unsafe { (api.get_button)(pad.handle, b) } {
+            buttons |= 1 << b;
+        }
+    }
+    let mut touch = 0u32;
+    if let (Some(num_fingers), Some(get_finger)) = (api.num_fingers, api.get_finger) {
+        for tp in 0..pad.touchpads.min(remap::MAX_TOUCHPADS as i32) {
+            let fingers = unsafe { num_fingers(pad.handle, tp) };
+            for f in 0..fingers.max(0) {
+                let (mut down, mut x, mut y, mut p) = (false, 0.0f32, 0.0f32, 0.0f32);
+                if unsafe { get_finger(pad.handle, tp, f, &mut down, &mut x, &mut y, &mut p) } && down {
+                    touch |= 1 << tp;
+                    break;
+                }
+            }
+        }
+    }
+    (buttons, touch)
 }
 
 fn rescan(api: &SdlApi, pads: &mut Vec<SdlPad>) {
@@ -182,12 +235,28 @@ fn rescan(api: &SdlApi, pads: &mut Vec<SdlPad>) {
             let p = (api.get_name)(handle);
             if p.is_null() { "SDL gamepad".into() } else { CStr::from_ptr(p).to_string_lossy().into_owned() }
         };
-        tracing::info!(id, name = %name, has_accel, "GyroAim enabled SDL3 gyro sensor");
+        let touchpads = api.num_touchpads.map_or(0, |f| unsafe { f(handle) });
+        let vendor = api.get_vendor.map_or(0, |f| unsafe { f(handle) });
+        let product = api.get_product.map_or(0, |f| unsafe { f(handle) });
+        let version = api.get_version.map_or(0, |f| unsafe { f() });
+        tracing::info!(
+            id,
+            name = %name,
+            vid = format_args!("{vendor:#06x}"),
+            pid = format_args!("{product:#06x}"),
+            sdl_version = version,
+            touchpads,
+            has_accel,
+            "GyroAim enabled SDL3 gyro sensor"
+        );
         pads.push(SdlPad {
             id,
             handle,
             tracker: Tracker::new(ImuCalibration::default(), config::current()),
             has_accel,
+            touchpads,
+            last_buttons: 0,
+            last_touch: 0,
         });
     }
     HAS_CONNECTED.store(!pads.is_empty(), std::sync::atomic::Ordering::Release);
@@ -218,6 +287,20 @@ fn load_existing_sdl() -> Option<SdlApi> {
             has_sensor: get!("SDL_GamepadHasSensor"),
             set_sensor_enabled: get!("SDL_SetGamepadSensorEnabled"),
             get_sensor_data: get!("SDL_GetGamepadSensorData"),
+            get_product: GetProcAddress(module, c"SDL_GetGamepadProduct".as_ptr().cast())
+                .map(|f| std::mem::transmute::<_, unsafe extern "C" fn(*mut c_void) -> u16>(f)),
+            get_version: GetProcAddress(module, c"SDL_GetVersion".as_ptr().cast())
+                .map(|f| std::mem::transmute::<_, unsafe extern "C" fn() -> i32>(f)),
+            num_touchpads: GetProcAddress(module, c"SDL_GetNumGamepadTouchpads".as_ptr().cast())
+                .map(|f| std::mem::transmute::<_, unsafe extern "C" fn(*mut c_void) -> i32>(f)),
+            num_fingers: GetProcAddress(module, c"SDL_GetNumGamepadTouchpadFingers".as_ptr().cast())
+                .map(|f| std::mem::transmute::<_, unsafe extern "C" fn(*mut c_void, i32) -> i32>(f)),
+            get_finger: GetProcAddress(module, c"SDL_GetGamepadTouchpadFinger".as_ptr().cast()).map(|f| {
+                std::mem::transmute::<
+                    _,
+                    unsafe extern "C" fn(*mut c_void, i32, i32, *mut bool, *mut f32, *mut f32, *mut f32) -> bool,
+                >(f)
+            }),
         })
     }
 }

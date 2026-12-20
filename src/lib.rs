@@ -13,6 +13,7 @@ pub mod hid;
 pub mod hook;
 pub mod input;
 pub mod menu;
+pub mod remap;
 pub mod sdl;
 pub mod steering;
 pub mod touchpad;
@@ -71,6 +72,8 @@ fn init(module_raw: usize) {
         menu_key = %config::format_vk(settings.menu_vk),
         "{NAME} initialized"
     );
+    let remap_path = dir.join("GyroRemap.ini");
+    remap::load(&remap_path);
     menu::start();
     hid::start();
     sdl::start();
@@ -96,11 +99,16 @@ fn init(module_raw: usize) {
     // The game may load XInput after the camera hook is in: keep trying.
     let mut xinput_hooked = steering::install_xinput_hook();
     let mut last_xinput_try = std::time::Instant::now();
+    let mut last_remap_check = std::time::Instant::now();
 
     loop {
         if !xinput_hooked && last_xinput_try.elapsed() >= Duration::from_secs(2) {
             last_xinput_try = std::time::Instant::now();
             xinput_hooked = steering::install_xinput_hook();
+        }
+        if last_remap_check.elapsed() >= Duration::from_secs(2) {
+            last_remap_check = std::time::Instant::now();
+            remap::reload_if_changed(&remap_path);
         }
         let cur = config::current();
         let (driving, blocked) = game::refresh_context();

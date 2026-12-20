@@ -78,6 +78,16 @@ pub fn set_world_paused(paused: bool) {
     WORLD_PAUSED.store(paused, Ordering::Release);
 }
 
+/// Whether the local player is in a driver / pilot seat (as last refreshed).
+pub fn driving_seat() -> bool {
+    DRIVING_SEAT.load(Ordering::Acquire)
+}
+
+/// Whether a pause / frontend / modal / radial-wheel overlay is up.
+pub fn world_paused() -> bool {
+    WORLD_PAUSED.load(Ordering::Acquire)
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 pub struct SampleContext {
     pub in_driving_seat: bool,

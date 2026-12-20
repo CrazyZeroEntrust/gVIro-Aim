@@ -223,6 +223,21 @@ unsafe extern "system" fn xinput_get_state_detour(user_index: u32, state: *mut X
         return res;
     }
     if user_index == 0 {
+        // Context-aware remap of extra inputs (grips, trackpads) onto Xbox buttons.
+        let injected = unsafe {
+            let gp = &mut (*state).gamepad;
+            crate::remap::apply(
+                &mut gp.buttons,
+                &mut gp.left_trigger,
+                &mut gp.right_trigger,
+                crate::gyro::driving_seat(),
+                crate::gyro::world_paused(),
+            )
+        };
+        if injected {
+            // Games that poll the packet number must see injected presses as changes.
+            unsafe { (*state).packet_number ^= 0x4000_0000 };
+        }
         let steer = current_value();
         if steer != 0.0 {
             let cur = unsafe { f32::from((*state).gamepad.thumb_lx) / 32767.0 };

@@ -1,0 +1,27 @@
+# GyroRemap.ini: context-aware remapping of controller inputs that XInput
+# can't carry (Steam Controller grips, trackpad touch, misc buttons).
+# Place beside GyroAim.dll. Edits are picked up within ~2 seconds.
+#
+# 1) Press each grip / trackpad click with the game running, then read
+#    mods\GyroAim.log. Lines like
+#      SDL input changed ... buttons=16 touch=
+#    tell you the names to use: btn16, touch0, ...
+# 2) Write rules as   [shift+]<context>.<source> = <target>[+<target>...]
+#
+# contexts: foot | driving | menu | any
+#   foot    = on foot or passenger seat      driving = driver / pilot seat
+#   menu    = pause, shop, modal, weapon wheel (anything GyroAim treats as blocked)
+# sources:  btn0..btn25 (SDL gamepad button index), touch0..touch7 (finger on touchpad N)
+# targets:  A B X Y LB RB LS RS LT RT UP DOWN LEFT RIGHT START BACK (join with +)
+#
+# Rules only ADD inputs; real presses always pass through.
+# `shift` makes one source a hold-to-shift layer: rules without `shift+` apply
+# only while it is NOT held, rules with `shift+` only while it IS held.
+
+# shift = btn19
+
+# Example: same grip, different job per context
+# foot.btn16    = X
+# driving.btn16 = LB
+# shift+foot.btn16 = RS
+# any.touch0    = RS
