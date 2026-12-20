@@ -243,8 +243,7 @@ unsafe extern "system" fn xinput_get_state_detour(user_index: u32, state: *mut X
                 &mut gp.buttons,
                 &mut gp.left_trigger,
                 &mut gp.right_trigger,
-                crate::gyro::driving_seat(),
-                crate::gyro::world_paused(),
+                crate::gyro::game_ctx(),
             )
         };
         if injected {

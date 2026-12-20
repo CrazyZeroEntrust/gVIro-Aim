@@ -74,6 +74,10 @@ fn init(module_raw: usize) {
     );
     let remap_path = dir.join("GyroRemap.ini");
     remap::load(&remap_path);
+    {
+        let (radio, probe) = remap::hud_settings();
+        game::configure_hud(radio, probe);
+    }
     menu::start();
     hid::start();
     sdl::start();
@@ -100,7 +104,8 @@ fn init(module_raw: usize) {
     let mut xinput_hooked = steering::install_xinput_hook();
     let mut last_xinput_try = std::time::Instant::now();
     let mut last_remap_check = std::time::Instant::now();
-    let mut last_ctx: Option<(bool, bool)> = None;
+    let mut last_ctx: Option<(bool, bool, bool, bool)> = None;
+    let mut last_probe = std::time::Instant::now();
     let mut last_stats = std::time::Instant::now();
 
     loop {
@@ -111,12 +116,19 @@ fn init(module_raw: usize) {
         if last_remap_check.elapsed() >= Duration::from_secs(2) {
             last_remap_check = std::time::Instant::now();
             remap::reload_if_changed(&remap_path);
+            let (radio, probe) = remap::hud_settings();
+            game::configure_hud(radio, probe);
         }
         let cur = config::current();
         let (driving, blocked) = game::refresh_context();
-        if last_ctx != Some((driving, blocked)) {
-            last_ctx = Some((driving, blocked));
-            tracing::info!(driving, blocked, "GyroAim context changed");
+        let (radio, wheel) = (gyro::radio_open(), gyro::weapon_wheel());
+        if last_ctx != Some((driving, blocked, radio, wheel)) {
+            last_ctx = Some((driving, blocked, radio, wheel));
+            tracing::info!(driving, blocked, radio, wheel, "GyroAim context changed");
+        }
+        if last_probe.elapsed() >= Duration::from_millis(250) {
+            last_probe = std::time::Instant::now();
+            game::probe_hud_changes();
         }
         if last_stats.elapsed() >= Duration::from_secs(15) {
             last_stats = std::time::Instant::now();

@@ -69,7 +69,7 @@ unsafe extern "C" fn get_button_detour(pad: *mut c_void, button: i32) -> bool {
     if OWN_THREAD.with(Cell::get) {
         return real;
     }
-    remap::sdl_button(button, real, crate::gyro::driving_seat(), crate::gyro::world_paused())
+    remap::sdl_button(button, real, crate::gyro::game_ctx())
 }
 
 unsafe extern "C" fn get_axis_detour(pad: *mut c_void, axis: i32) -> i16 {
@@ -78,7 +78,7 @@ unsafe extern "C" fn get_axis_detour(pad: *mut c_void, axis: i32) -> i16 {
     if OWN_THREAD.with(Cell::get) {
         return real;
     }
-    remap::sdl_axis(axis, real, crate::gyro::driving_seat(), crate::gyro::world_paused())
+    remap::sdl_axis(axis, real, crate::gyro::game_ctx())
 }
 
 fn install_input_hooks(api: &SdlApi) {
@@ -178,11 +178,17 @@ pub fn start() {
                 }
                 let now = Instant::now();
                 let (mut all_buttons, mut all_touch) = (0u32, 0u32);
+                let mut all_xy = [(0.5f32, 0.5f32); remap::MAX_TOUCHPADS as usize];
                 for pad in &mut pads {
                     // Raw buttons + touchpad contact for the remap layer (and probe log).
-                    let (buttons, touch) = read_extras(&api, pad);
+                    let (buttons, touch, xy) = read_extras(&api, pad);
                     all_buttons |= buttons;
                     all_touch |= touch;
+                    for (i, p) in xy.iter().enumerate() {
+                        if touch & (1 << i) != 0 {
+                            all_xy[i] = *p;
+                        }
+                    }
                     if buttons != pad.last_buttons || touch != pad.last_touch {
                         tracing::info!(
                             id = pad.id,
@@ -213,7 +219,7 @@ pub fn start() {
                     let motion = pad.tracker.sample_sdl_ts(gyro_rad, accel, 0, l2, r3, now);
                     Motion::record(&mut SDL_MOTION.lock().unwrap_or_else(PoisonError::into_inner), motion);
                 }
-                remap::publish_sdl(all_buttons, all_touch);
+                remap::publish_sdl(all_buttons, all_touch, all_xy);
                 std::thread::sleep(Duration::from_millis(4));
             }
         });
@@ -230,7 +236,7 @@ pub fn take_gyro() -> [f32; 2] {
 }
 
 /// Reads every SDL button bit plus per-touchpad finger contact for one pad.
-fn read_extras(api: &SdlApi, pad: &SdlPad) -> (u32, u32) {
+fn read_extras(api: &SdlApi, pad: &SdlPad) -> (u32, u32, [(f32, f32); remap::MAX_TOUCHPADS as usize]) {
     let mut buttons = 0u32;
     for b in 0..SDL_BUTTON_SCAN {
         if unsafe { (api.get_button)(pad.handle, b) } {
@@ -238,6 +244,7 @@ fn read_extras(api: &SdlApi, pad: &SdlPad) -> (u32, u32) {
         }
     }
     let mut touch = 0u32;
+    let mut xy = [(0.5f32, 0.5f32); remap::MAX_TOUCHPADS as usize];
     if let (Some(num_fingers), Some(get_finger)) = (api.num_fingers, api.get_finger) {
         for tp in 0..pad.touchpads.min(remap::MAX_TOUCHPADS as i32) {
             let fingers = unsafe { num_fingers(pad.handle, tp) };
@@ -245,12 +252,13 @@ fn read_extras(api: &SdlApi, pad: &SdlPad) -> (u32, u32) {
                 let (mut down, mut x, mut y, mut p) = (false, 0.0f32, 0.0f32, 0.0f32);
                 if unsafe { get_finger(pad.handle, tp, f, &mut down, &mut x, &mut y, &mut p) } && down {
                     touch |= 1 << tp;
+                    xy[tp as usize] = (x, y);
                     break;
                 }
             }
         }
     }
-    (buttons, touch)
+    (buttons, touch, xy)
 }
 
 fn rescan(api: &SdlApi, pads: &mut Vec<SdlPad>) {

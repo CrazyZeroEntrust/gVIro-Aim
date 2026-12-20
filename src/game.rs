@@ -2,7 +2,9 @@
 //! Read-only ECS and UI state inspection for GTA VI Xbox Series build 1.0.2.1.
 //! Zero game memory writes; every pointer-chasing read is fault-safe (`peek`).
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::{LazyLock, Mutex};
 
 use crate::gyro;
 
@@ -162,10 +164,14 @@ pub fn refresh_context() -> (bool, bool) {
     if blocked {
         gyro::set_driving_seat(false);
         gyro::set_weapon_held(false);
+        gyro::set_radio_open(false);
+        gyro::set_weapon_wheel(weapon_wheel_open_in(base));
         return (false, true);
     }
     let driving = in_driving_seat_in(base).unwrap_or(false);
     gyro::set_driving_seat(driving);
+    gyro::set_weapon_wheel(false);
+    gyro::set_radio_open(radio_open_in(base));
     gyro::set_weapon_held(holding_weapon_in(base).unwrap_or(false));
     (driving, false)
 }
@@ -195,19 +201,84 @@ fn hud_comp_visible(base: usize, entries: u64, count: usize, hash: u32) -> Optio
             std::cmp::Ordering::Greater => hi = mid,
             std::cmp::Ordering::Equal => {
                 let comp = peek_ptr(entry + 8)?;
-                let vtbl = peek_ptr(comp)?;
-                if peek::<u64>(vtbl + 0x28)? != (base + HUD_STD_STATE_VFN) as u64 {
-                    return None;
-                }
-                if peek::<u8>(comp + 0x3a)? != 2 || peek::<u16>(comp + 0x38)? != 0 {
-                    return Some(false);
-                }
-                let vis = peek::<u32>(comp + 0x34)?;
-                return Some((vis & 2) != 0 || (vis & 1) == 0);
+                return comp_visible(base, comp);
             }
         }
     }
     None
+}
+
+/// Visibility of one HUD component (`None` when it is not a standard-state one).
+fn comp_visible(base: usize, comp: u64) -> Option<bool> {
+    let vtbl = peek_ptr(comp)?;
+    if peek::<u64>(vtbl + 0x28)? != (base + HUD_STD_STATE_VFN) as u64 {
+        return None;
+    }
+    if peek::<u8>(comp + 0x3a)? != 2 || peek::<u16>(comp + 0x38)? != 0 {
+        return Some(false);
+    }
+    let vis = peek::<u32>(comp + 0x34)?;
+    Some((vis & 2) != 0 || (vis & 1) == 0)
+}
+
+static RADIO_HASH: AtomicU32 = AtomicU32::new(0);
+static PROBE_HUD: AtomicBool = AtomicBool::new(false);
+static HUD_SNAPSHOT: LazyLock<Mutex<HashMap<u32, bool>>> = LazyLock::new(Mutex::default);
+
+/// Applies `radio_hud` / `probe_hud` from `GyroRemap.ini`.
+pub fn configure_hud(radio_hash: Option<u32>, probe: bool) {
+    let new = radio_hash.unwrap_or(0);
+    if RADIO_HASH.swap(new, Ordering::AcqRel) != new {
+        tracing::info!(radio_hud = format_args!("{new:#010x}"), "GyroAim radio wheel HUD id set");
+    }
+    if PROBE_HUD.swap(probe, Ordering::AcqRel) != probe {
+        tracing::info!(probe, "GyroAim HUD probe toggled");
+        HUD_SNAPSHOT.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    }
+}
+
+fn weapon_wheel_open_in(base: usize) -> bool {
+    hud_table(base)
+        .and_then(|(entries, count)| hud_comp_visible(base, entries, count, HUD_QUICK_SELECT))
+        .unwrap_or(false)
+}
+
+fn radio_open_in(base: usize) -> bool {
+    let hash = RADIO_HASH.load(Ordering::Acquire);
+    if hash == 0 {
+        return false;
+    }
+    hud_table(base)
+        .and_then(|(entries, count)| hud_comp_visible(base, entries, count, hash))
+        .unwrap_or(false)
+}
+
+/// When `probe_hud` is on, logs every HUD component whose visibility changed
+/// since the last call, as `HUD component 0x.... visible=true|false`. Open the
+/// radio wheel and look for the id that flips with it.
+pub fn probe_hud_changes() {
+    if !PROBE_HUD.load(Ordering::Acquire) {
+        return;
+    }
+    let base = title_base();
+    let Some((entries, count)) = (base != 0).then(|| hud_table(base)).flatten() else {
+        return;
+    };
+    let mut snap = HUD_SNAPSHOT.lock().unwrap_or_else(|e| e.into_inner());
+    for i in 0..count {
+        let entry = entries + (i * 16) as u64;
+        let (Some(hash), Some(comp)) = (peek::<u32>(entry), peek_ptr(entry + 8)) else {
+            continue;
+        };
+        let Some(vis) = comp_visible(base, comp) else {
+            continue;
+        };
+        if let Some(prev) = snap.insert(hash, vis)
+            && prev != vis
+        {
+            tracing::info!("GyroAim HUD component {hash:#010x} visible={vis}");
+        }
+    }
 }
 
 fn ecs_slot_with_size(ent_idx: usize, stride: usize, map: u64, pools: u64, comp_id: usize) -> Option<(u64, u64)> {

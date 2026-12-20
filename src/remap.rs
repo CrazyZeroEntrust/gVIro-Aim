@@ -31,7 +31,7 @@
 
 use std::path::Path;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{LazyLock, RwLock};
+use std::sync::{LazyLock, Mutex, RwLock};
 use std::time::SystemTime;
 
 pub const XI_UP: u16 = 0x0001;
@@ -56,17 +56,25 @@ pub const MAX_TOUCHPADS: u32 = 8;
 
 static SDL_BUTTONS: AtomicU32 = AtomicU32::new(0);
 static SDL_TOUCH: AtomicU32 = AtomicU32::new(0);
+/// Last finger position per touchpad, normalised 0..=1 with (0, 0) top-left.
+static TOUCH_XY: LazyLock<Mutex<[(f32, f32); MAX_TOUCHPADS as usize]>> =
+    LazyLock::new(|| Mutex::new([(0.5, 0.5); MAX_TOUCHPADS as usize]));
 
 /// Called by the SDL poll thread every tick with the OR of all pads.
-pub fn publish_sdl(buttons: u32, touch: u32) {
+pub fn publish_sdl(buttons: u32, touch: u32, xy: [(f32, f32); MAX_TOUCHPADS as usize]) {
     SDL_BUTTONS.store(buttons, Ordering::Release);
     SDL_TOUCH.store(touch, Ordering::Release);
+    *TOUCH_XY.lock().unwrap_or_else(|e| e.into_inner()) = xy;
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Ctx {
     Foot,
     Driving,
+    /// The radio wheel is up (needs `radio_hud = 0x...` in the ini).
+    Radio,
+    /// The weapon wheel is up (it is also `blocked`, but this wins).
+    Wheel,
     /// Pause / frontend / modal / radial weapon wheel (anything `world_blocked`).
     Menu,
 }
@@ -88,6 +96,9 @@ pub struct Target {
     pub buttons: u16,
     pub lt: bool,
     pub rt: bool,
+    /// Drive the left / right stick from a touchpad's finger position (SDL path only).
+    pub lstick: bool,
+    pub rstick: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -101,15 +112,30 @@ struct Rule {
 }
 
 /// What the rules do right now.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Eval {
     pub target: Target,
     /// Bit n = SDL button n is hidden from the title.
     pub suppress_sdl: u32,
+    /// Stick positions (-1..=1, y down) taken from a touchpad finger.
+    pub left: Option<(f32, f32)>,
+    pub right: Option<(f32, f32)>,
+}
+
+/// What the game is doing right now, as `game.rs` reads it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct GameCtx {
+    pub driving: bool,
+    /// Pause / frontend / modal / weapon wheel (anything `world_blocked`).
+    pub blocked: bool,
+    pub radio: bool,
+    pub wheel: bool,
 }
 
 #[derive(Clone, Debug, Default)]
 pub struct RemapConfig {
+    radio_hud: Option<u32>,
+    probe_hud: bool,
     shift: Option<Source>,
     rules: Vec<Rule>,
 }
@@ -123,10 +149,14 @@ impl RemapConfig {
     }
 }
 
-pub fn context(driving: bool, blocked: bool) -> Ctx {
-    if blocked {
+pub fn context(g: GameCtx) -> Ctx {
+    if g.wheel {
+        Ctx::Wheel
+    } else if g.blocked {
         Ctx::Menu
-    } else if driving {
+    } else if g.radio {
+        Ctx::Radio
+    } else if g.driving {
         Ctx::Driving
     } else {
         Ctx::Foot
@@ -164,6 +194,8 @@ fn parse_target(raw: &str) -> Option<(Target, bool)> {
             "B" => t.buttons |= XI_B,
             "X" => t.buttons |= XI_X,
             "Y" => t.buttons |= XI_Y,
+            "LSTICK" => t.lstick = true,
+            "RSTICK" => t.rstick = true,
             "LT" | "L2" => t.lt = true,
             "RT" | "R2" => t.rt = true,
             _ => return None,
@@ -187,6 +219,18 @@ pub fn parse(text: &str) -> (RemapConfig, Vec<String>) {
         };
         let key = key.trim().to_ascii_lowercase();
         let val = val.trim();
+        if key == "radio_hud" {
+            let hex = val.trim_start_matches("0x").trim_start_matches("0X");
+            match u32::from_str_radix(hex, 16).ok().filter(|&h| h != 0) {
+                Some(h) => cfg.radio_hud = Some(h),
+                None => warnings.push(format!("line {}: radio_hud must be a hex id like 0x1a2b3c4d", n + 1)),
+            }
+            continue;
+        }
+        if key == "probe_hud" {
+            cfg.probe_hud = matches!(val.to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on");
+            continue;
+        }
         if key == "shift" {
             match parse_source(val) {
                 Some(s) => cfg.shift = Some(s),
@@ -206,6 +250,8 @@ pub fn parse(text: &str) -> (RemapConfig, Vec<String>) {
             "any" => CtxMatch::Any,
             "foot" => CtxMatch::Only(Ctx::Foot),
             "driving" => CtxMatch::Only(Ctx::Driving),
+            "radio" => CtxMatch::Only(Ctx::Radio),
+            "wheel" => CtxMatch::Only(Ctx::Wheel),
             "menu" => CtxMatch::Only(Ctx::Menu),
             other => {
                 warnings.push(format!("line {}: unknown context '{other}' (any|foot|driving|menu)", n + 1));
@@ -216,6 +262,10 @@ pub fn parse(text: &str) -> (RemapConfig, Vec<String>) {
             warnings.push(format!("line {}: bad source '{src}' or target '{val}'", n + 1));
             continue;
         };
+        if (target.lstick || target.rstick) && !matches!(source, Source::Touch(_)) {
+            warnings.push(format!("line {}: LSTICK / RSTICK need a touchN source", n + 1));
+            continue;
+        }
         if suppress && !matches!(source, Source::Btn(_)) {
             warnings.push(format!("line {}: NONE only works on btnN sources", n + 1));
             continue;
@@ -237,6 +287,28 @@ fn pressed(source: Source, buttons: u32, touch: u32) -> bool {
 /// (`NONE`) rule applies whenever its context and shift layer are active,
 /// whether or not the button is held.
 pub fn evaluate(cfg: &RemapConfig, ctx: Ctx, sdl_buttons: u32, sdl_touch: u32) -> Eval {
+    evaluate_xy(cfg, ctx, sdl_buttons, sdl_touch, &[(0.5, 0.5); MAX_TOUCHPADS as usize])
+}
+
+/// A touchpad position as a stick: centre is 0, the pad's edge is 1 (a
+/// round pad's rim, clamped to the unit circle), and y grows downward like SDL's axes.
+fn pad_to_stick((x, y): (f32, f32)) -> (f32, f32) {
+    let (dx, dy) = ((x - 0.5) * 2.0, (y - 0.5) * 2.0);
+    let len = dx.hypot(dy);
+    if len > 1.0 { (dx / len, dy / len) } else { (dx, dy) }
+}
+
+fn axis_i16(v: f32) -> i16 {
+    (v.clamp(-1.0, 1.0) * f32::from(i16::MAX)).round() as i16
+}
+
+pub fn evaluate_xy(
+    cfg: &RemapConfig,
+    ctx: Ctx,
+    sdl_buttons: u32,
+    sdl_touch: u32,
+    xy: &[(f32, f32); MAX_TOUCHPADS as usize],
+) -> Eval {
     let shift_held = cfg.shift.is_some_and(|s| pressed(s, sdl_buttons, sdl_touch));
     let mut out = Eval::default();
     for rule in &cfg.rules {
@@ -254,6 +326,17 @@ pub fn evaluate(cfg: &RemapConfig, ctx: Ctx, sdl_buttons: u32, sdl_touch: u32) -
             out.target.buttons |= rule.target.buttons;
             out.target.lt |= rule.target.lt;
             out.target.rt |= rule.target.rt;
+            out.target.lstick |= rule.target.lstick;
+            out.target.rstick |= rule.target.rstick;
+            if let Source::Touch(n) = rule.source {
+                let stick = pad_to_stick(xy[usize::from(n)]);
+                if rule.target.lstick {
+                    out.left = Some(stick);
+                }
+                if rule.target.rstick {
+                    out.right = Some(stick);
+                }
+            }
         }
     }
     out
@@ -285,19 +368,14 @@ pub fn reload_if_changed(path: &Path) {
 
 /// ORs the mapped inputs into an XInput gamepad. Returns `true` when anything
 /// was added so the caller can bump the packet number.
-pub fn apply(buttons: &mut u16, lt: &mut u8, rt: &mut u8, driving: bool, blocked: bool) -> bool {
+/// (Stick targets work only on the SDL path, which is what VODKA uses.)
+pub fn apply(buttons: &mut u16, lt: &mut u8, rt: &mut u8, g: GameCtx) -> bool {
     let cfg = CONFIG.read().unwrap_or_else(|e| e.into_inner());
     if cfg.is_empty() {
         return false;
     }
-    let t = evaluate(
-        &cfg,
-        context(driving, blocked),
-        SDL_BUTTONS.load(Ordering::Acquire),
-        SDL_TOUCH.load(Ordering::Acquire),
-    )
-    .target;
-    if t == Target::default() {
+    let t = evaluate(&cfg, context(g), SDL_BUTTONS.load(Ordering::Acquire), SDL_TOUCH.load(Ordering::Acquire)).target;
+    if t.buttons == 0 && !t.lt && !t.rt {
         return false;
     }
     *buttons |= t.buttons;
@@ -328,22 +406,24 @@ const SDL_BUTTON_TO_XI: [(i32, u16); 14] = [
     (14, XI_RIGHT),
 ];
 
-fn current_eval(driving: bool, blocked: bool) -> Option<Eval> {
+fn current_eval(g: GameCtx) -> Option<Eval> {
     let cfg = CONFIG.read().unwrap_or_else(|e| e.into_inner());
     (!cfg.is_empty()).then(|| {
-        evaluate(
+        let xy = *TOUCH_XY.lock().unwrap_or_else(|e| e.into_inner());
+        evaluate_xy(
             &cfg,
-            context(driving, blocked),
+            context(g),
             SDL_BUTTONS.load(Ordering::Acquire),
             SDL_TOUCH.load(Ordering::Acquire),
+            &xy,
         )
     })
 }
 
 /// Answer for the title's `SDL_GetGamepadButton(pad, button)`: injected
 /// presses win, then hidden buttons, else the real state.
-pub fn sdl_button(button: i32, real: bool, driving: bool, blocked: bool) -> bool {
-    let Some(ev) = current_eval(driving, blocked) else {
+pub fn sdl_button(button: i32, real: bool, g: GameCtx) -> bool {
+    let Some(ev) = current_eval(g) else {
         return real;
     };
     if let Some(&(_, xi)) = SDL_BUTTON_TO_XI.iter().find(|(b, _)| *b == button)
@@ -357,18 +437,33 @@ pub fn sdl_button(button: i32, real: bool, driving: bool, blocked: bool) -> bool
     real
 }
 
-/// Answer for the title's `SDL_GetGamepadAxis(pad, axis)` (4 = LT, 5 = RT).
-pub fn sdl_axis(axis: i32, real: i16, driving: bool, blocked: bool) -> i16 {
-    if axis != 4 && axis != 5 {
+/// Answer for the title's `SDL_GetGamepadAxis(pad, axis)`: 0..=3 are the
+/// sticks (a touchpad rule replaces them while the finger is down), 4 and 5 the triggers.
+pub fn sdl_axis(axis: i32, real: i16, g: GameCtx) -> i16 {
+    if !(0..=5).contains(&axis) {
         return real;
     }
-    let Some(ev) = current_eval(driving, blocked) else {
+    let Some(ev) = current_eval(g) else {
         return real;
     };
-    if (axis == 4 && ev.target.lt) || (axis == 5 && ev.target.rt) {
-        return i16::MAX;
+    match axis {
+        0..=3 => {
+            let (pair, i) = if axis < 2 { (ev.left, axis) } else { (ev.right, axis - 2) };
+            match pair {
+                Some((x, y)) => axis_i16(if i == 0 { x } else { y }),
+                None => real,
+            }
+        }
+        4 if ev.target.lt => i16::MAX,
+        5 if ev.target.rt => i16::MAX,
+        _ => real,
     }
-    real
+}
+
+/// `(radio_hud, probe_hud)` from the loaded ini.
+pub fn hud_settings() -> (Option<u32>, bool) {
+    let cfg = CONFIG.read().unwrap_or_else(|e| e.into_inner());
+    (cfg.radio_hud, cfg.probe_hud)
 }
 
 /// Human-readable list of pressed bit indexes, for the probe log.
@@ -379,6 +474,10 @@ pub fn describe_bits(bits: u32) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn g(driving: bool, blocked: bool, radio: bool, wheel: bool) -> GameCtx {
+        GameCtx { driving, blocked, radio, wheel }
+    }
 
     const INI: &str = "\
 # comment
@@ -425,15 +524,51 @@ nope.btn1 = A
         let (cfg, _) = parse(INI);
         for ctx in [Ctx::Foot, Ctx::Driving, Ctx::Menu] {
             let t = evaluate(&cfg, ctx, 0, 1).target;
-            assert_eq!(t, Target { buttons: XI_A, lt: true, rt: false });
+            assert_eq!(t, Target { buttons: XI_A, lt: true, ..Target::default() });
         }
     }
 
     #[test]
+    fn radio_context_and_hud_settings_parse() {
+        let (cfg, warns) = parse(
+            "radio_hud = 0x2c790e9c\nprobe_hud = true\nradio.btn16 = DOWN\ndriving.btn16 = LB\nradio_hud\nradio_hud = zz\n",
+        );
+        assert_eq!(warns.len(), 2, "{warns:?}");
+        assert_eq!((cfg.radio_hud, cfg.probe_hud), (Some(0x2c79_0e9c), true));
+        let grip = 1 << 16;
+        // Radio wheel up while driving: only the radio rule fires.
+        assert_eq!(evaluate(&cfg, context(g(true, false, true, false)), grip, 0).target.buttons, XI_DOWN);
+        assert_eq!(evaluate(&cfg, context(g(true, false, false, false)), grip, 0).target.buttons, XI_LB);
+        assert_eq!(evaluate(&cfg, context(g(true, true, true, false)), grip, 0), Eval::default());
+    }
+
+    #[test]
+    fn pad_position_becomes_a_clamped_stick() {
+        let (cfg, _) = parse("wheel.touch1 = RSTICK\n");
+        let mut xy = [(0.5, 0.5); 8];
+        xy[1] = (0.5, 0.0); // top edge
+        let top = evaluate_xy(&cfg, Ctx::Wheel, 0, 1 << 1, &xy);
+        let (x, y) = top.right.unwrap();
+        assert!(x.abs() < 1e-6 && (y + 1.0).abs() < 1e-6, "{x} {y}");
+        assert_eq!(top.left, None);
+        xy[1] = (1.0, 1.0); // square corner: clamped to the unit circle
+        let (x, y) = evaluate_xy(&cfg, Ctx::Wheel, 0, 1 << 1, &xy).right.unwrap();
+        assert!((x.hypot(y) - 1.0).abs() < 1e-5 && x > 0.0 && y > 0.0);
+        // Not in the wheel, or finger up: nothing.
+        assert_eq!(evaluate_xy(&cfg, Ctx::Foot, 0, 1 << 1, &xy).right, None);
+        assert_eq!(evaluate_xy(&cfg, Ctx::Wheel, 0, 0, &xy).right, None);
+    }
+
+    #[test]
     fn context_priority_blocked_beats_driving() {
-        assert_eq!(context(true, true), Ctx::Menu);
-        assert_eq!(context(true, false), Ctx::Driving);
-        assert_eq!(context(false, false), Ctx::Foot);
+        assert_eq!(context(g(true, true, true, false)), Ctx::Menu);
+        assert_eq!(context(g(true, false, false, false)), Ctx::Driving);
+        assert_eq!(context(g(false, false, false, false)), Ctx::Foot);
+        assert_eq!(context(g(true, false, true, false)), Ctx::Radio);
+        // The weapon wheel is also `blocked`, but gets its own context.
+        assert_eq!(context(g(false, true, false, true)), Ctx::Wheel);
+        assert_eq!(context(g(true, true, true, true)), Ctx::Wheel);
+        assert_eq!(context(g(false, false, true, false)), Ctx::Radio);
     }
 
     #[test]
@@ -454,26 +589,40 @@ nope.btn1 = A
     fn sdl_answers_and_xinput_apply_use_the_global_rules() {
         // This is the only test that touches the global config and SDL state.
         let (mut b, mut lt, mut rt) = (0u16, 0u8, 0u8);
-        assert!(!apply(&mut b, &mut lt, &mut rt, false, false), "no rules -> no-op");
+        assert!(!apply(&mut b, &mut lt, &mut rt, GameCtx::default()), "no rules -> no-op");
         assert_eq!((b, lt, rt), (0, 0, 0));
         let (cfg, _) = parse("foot.btn16 = A+LT\nany.btn20 = NONE\n");
         *CONFIG.write().unwrap() = cfg;
-        publish_sdl(1 << 16, 0);
+        publish_sdl(1 << 16, 0, [(0.5, 0.5); 8]);
         // A injected, real state of other buttons untouched.
-        assert!(sdl_button(0, false, false, false));
-        assert!(!sdl_button(1, false, false, false));
-        assert!(sdl_button(1, true, false, false));
+        assert!(sdl_button(0, false, g(false, false, false, false)));
+        assert!(!sdl_button(1, false, g(false, false, false, false)));
+        assert!(sdl_button(1, true, g(false, false, false, false)));
         // Touchpad click (20) hidden even when really pressed.
-        assert!(!sdl_button(20, true, false, false));
+        assert!(!sdl_button(20, true, g(false, false, false, false)));
         // LT forced down on foot, not while driving.
-        assert_eq!(sdl_axis(4, 0, false, false), i16::MAX);
-        assert_eq!(sdl_axis(4, 123, true, false), 123);
-        assert_eq!(sdl_axis(5, 7, false, false), 7);
+        assert_eq!(sdl_axis(4, 0, g(false, false, false, false)), i16::MAX);
+        assert_eq!(sdl_axis(4, 123, g(true, false, false, false)), 123);
+        assert_eq!(sdl_axis(5, 7, g(false, false, false, false)), 7);
         // The XInput path sees the same rule.
-        assert!(apply(&mut b, &mut lt, &mut rt, false, false));
+        assert!(apply(&mut b, &mut lt, &mut rt, GameCtx::default()));
         assert_eq!((b, lt), (XI_A, 255));
+        // A left-trackpad rule drives the left stick only inside the weapon wheel.
+        let (stick_cfg, warns) = parse("wheel.touch0 = LSTICK\nfoot.btn1 = LSTICK\n");
+        assert_eq!(warns.len(), 1, "{warns:?}"); // LSTICK needs a touch source
+        *CONFIG.write().unwrap() = stick_cfg;
+        let mut xy = [(0.5, 0.5); 8];
+        xy[0] = (1.0, 0.5); // finger on the right edge, vertically centred
+        publish_sdl(0, 1, xy);
+        let wheel = g(false, true, false, true);
+        assert_eq!(sdl_axis(0, 5, wheel), i16::MAX);
+        assert_eq!(sdl_axis(1, 5, wheel), 0);
+        assert_eq!(sdl_axis(2, 9, wheel), 9, "right stick untouched");
+        assert_eq!(sdl_axis(0, 5, GameCtx::default()), 5, "real stick outside the wheel");
+        publish_sdl(0, 0, xy); // finger lifted
+        assert_eq!(sdl_axis(0, 5, wheel), 5);
         *CONFIG.write().unwrap() = RemapConfig::default();
-        publish_sdl(0, 0);
+        publish_sdl(0, 0, [(0.5, 0.5); 8]);
     }
 
 }

@@ -61,6 +61,8 @@ static DRIVING_SEAT: AtomicBool = AtomicBool::new(false);
 static WEAPON_HELD: AtomicBool = AtomicBool::new(false);
 static WEAPON_DETECTION_READY: AtomicBool = AtomicBool::new(false);
 static WORLD_PAUSED: AtomicBool = AtomicBool::new(false);
+static RADIO_OPEN: AtomicBool = AtomicBool::new(false);
+static WEAPON_WHEEL: AtomicBool = AtomicBool::new(false);
 
 pub fn set_driving_seat(driving: bool) {
     DRIVING_SEAT.store(driving, Ordering::Release);
@@ -76,6 +78,34 @@ pub fn set_weapon_detection_ready(ready: bool) {
 
 pub fn set_world_paused(paused: bool) {
     WORLD_PAUSED.store(paused, Ordering::Release);
+}
+
+pub fn set_weapon_wheel(open: bool) {
+    WEAPON_WHEEL.store(open, Ordering::Release);
+}
+
+/// Whether the radial weapon wheel is up.
+pub fn weapon_wheel() -> bool {
+    WEAPON_WHEEL.load(Ordering::Acquire)
+}
+
+/// Everything the remap layer needs to know about the game, in one value.
+pub fn game_ctx() -> crate::remap::GameCtx {
+    crate::remap::GameCtx {
+        driving: driving_seat(),
+        blocked: world_paused(),
+        radio: radio_open(),
+        wheel: weapon_wheel(),
+    }
+}
+
+pub fn set_radio_open(open: bool) {
+    RADIO_OPEN.store(open, Ordering::Release);
+}
+
+/// Whether the radio wheel is up (needs `radio_hud` in `GyroRemap.ini`).
+pub fn radio_open() -> bool {
+    RADIO_OPEN.load(Ordering::Acquire)
 }
 
 /// Whether the local player is in a driver / pilot seat (as last refreshed).
