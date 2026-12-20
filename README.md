@@ -1,8 +1,21 @@
-# vodka-gyro-aim (`GyroAim.dll`)
+# gVIro Aim (`GyroAim.dll`)
 
-Standalone pure-Rust 6-DOF gyro aiming mod for [VODKA](https://github.com/skuza-oss/vodka) (GTA VI Xbox Series build `1.0.2.1`).
+Standalone pure-Rust 6-DOF gyro aiming & tilt steering mod for [VODKA](https://github.com/skuza-oss/vodka), **Larp More Better** (`v0.6.3`), and **Tequila** (GTA VI Xbox Series build `1.0.2.1`).
 
-Drop `GyroAim.dll` into VODKA's `mods\` folder — no custom `vodka.exe` fork or ViceHook required (uses ViceHook's `getGameBase` / `getGameVersion` as a fast path when installed, otherwise locates the mapped `1.0.2.1` image directly).
+Drop `GyroAim.dll` into the layer's `mods\` folder — no custom fork or ViceHook required (uses ViceHook's `getGameBase` / `getGameVersion` as a fast path when installed, otherwise locates the mapped `1.0.2.1` image directly).
+
+## Compatibility
+
+Verified against source for build `1.0.2.1` (`b99f876b...`, PE timestamp `1_794_606_036`):
+
+| Layer | Status | Notes |
+|---|---|---|
+| **VODKA** | Supported | Drop into `mods\`. Disable built-in `LARP_DS_GYRO=1` if your build includes it so turns don't double up. |
+| **Larp More Better** (`v0.6.3`) | Supported | Drop into `<larp-root>\mods`, `<exe-dir>\mods`, or `%LOCALAPPDATA%\larp\mods`. Loads after the title image is ready and chains cleanly with `mousehook`. |
+| **Tequila** (`main`) | Supported | Drop into `mods\` beside the exe (or `LARP_MODS_DIR`). Chains cleanly with `mouselook`. |
+
+- **No hotkey conflicts:** `F4` and `RB + D-pad down` (`R1 + D-pad down`) are free on all three layers.
+- **Known caveats:** Tilt steering injects via `XInputGetState` (`xinput1_4.dll` / `xinput9_1_0.dll` / `xinput1_3.dll`), so it requires XInput (Xbox / DS4Windows / Steam Input). While the overlay is open, keyboard keys (`WH_KEYBOARD_LL`) and XInput controller buttons are held back from the game; native PlayStation HID and SDL3 buttons may still pass through.
 
 ## Features
 
@@ -27,13 +40,13 @@ Drop `GyroAim.dll` into VODKA's `mods\` folder — no custom `vodka.exe` fork or
 - **Update notice:** once per session GyroAim asks GitHub for the latest release. If a newer one is out, a notice pops up at the top of the game for a few seconds and the overlay header shows it; press `U` / `Y` in the overlay to open the download page. Turn it off with `check_updates = false`.
 - **Advanced DualSense / DS4 features (ported from `joisful/vodka-dualsense`):**
   - **Touchpad-touch gating / ratcheting (`touch_gate`):** Only turn the camera while at least one finger touches the DualSense or DualShock 4 touchpad — lift your thumb to reposition cleanly
-  - **Gravity-based gyro steering (`steering`):** Pitch-invariant tilt steering wheel while driving, with configurable sensitivity, deadzone, and lock angle; auto-recenters on vehicle entry and on a quick **two-finger touchpad tap**, and pauses gyro aiming while steering is live (injected via `xinput1_4.dll!XInputGetState` without patching game memory)
+  - **Gravity-based gyro steering (`steering`):** Pitch-invariant tilt steering wheel while driving, with configurable sensitivity, deadzone, and lock angle; auto-recenters on vehicle entry and on a quick **two-finger touchpad tap**, and pauses gyro aiming while steering is live (injected via `XInputGetState` in `xinput1_4.dll` / `xinput9_1_0.dll` / `xinput1_3.dll` without patching game memory)
 
 ## Installation
 
-1. Copy `GyroAim.dll` into `<VODKA folder>\mods\`.
-2. Optional: copy `GyroAim.ini.example` to `<VODKA folder>\mods\GyroAim.ini` and customize your settings (on first run, `GyroAim.dll` creates a default `GyroAim.ini` automatically if missing).
-3. Launch the game normally. Check `<VODKA folder>\mods\GyroAim.log` for connection and hook diagnostics.
+1. Copy `GyroAim.dll` into your compatibility layer's `mods\` folder (see [Compatibility](#compatibility) above).
+2. Optional: copy `GyroAim.ini.example` to `mods\GyroAim.ini` and customize your settings (on first run, `GyroAim.dll` creates a default `GyroAim.ini` automatically if missing).
+3. Launch the game normally and press **`F4`** or **RB + D-pad down** (`R1 + D-pad down`) to open the overlay. Check `mods\GyroAim.log` for connection and hook diagnostics.
 
 > **Note:** If you are running a VODKA build with built-in gyro aiming (`LARP_DS_GYRO=1`), turn one of them off so gyro turns are not applied twice.
 
@@ -60,7 +73,7 @@ Environment variables `LARP_DS_GYRO_*` override values from `GyroAim.ini` when s
 | `accel_max_dps` | `LARP_DS_GYRO_ACCEL_MAX` | `75.0` | Speed where acceleration peaks (deg/s) |
 | `auto_calibrate` | `LARP_DS_GYRO_AUTOCAL` | `true` | Learn rest gyro bias automatically while inactive |
 | `touch_gate` | `LARP_DS_GYRO_TOUCH` | `false` | Only aim while a finger touches the DualSense/DS4 touchpad (ratcheting) |
-| `steering` | `LARP_DS_GYRO_STEERING` | `false` | Tilt-based gyro steering while driving (via `xinput1_4.dll!XInputGetState`) |
+| `steering` | `LARP_DS_GYRO_STEERING` | `false` | Tilt-based gyro steering while driving (via `XInputGetState`; requires XInput / DS4Windows / Steam Input) |
 | `steering_sensitivity` | `LARP_DS_GYRO_STEERING_SENS` | `1.0` | Steering sensitivity multiplier (`0.2`–`5.0`) |
 | `steering_deadzone_deg` | `LARP_DS_GYRO_STEERING_DEADZONE` | `1.5` | Steering tilt deadzone in degrees (`0.0`–`15.0`) |
 | `steering_lock_deg` | `LARP_DS_GYRO_STEERING_LOCK` | `45.0` | Tilt angle in degrees for full steering lock (`10.0`–`90.0`) |

@@ -19,7 +19,7 @@ use windows_sys::w;
 use crate::config;
 
 pub const CURRENT: &str = env!("CARGO_PKG_VERSION");
-const REPO: &str = "SixEyedVixen/vodka-gyro-aim";
+const REPO: &str = "SixEyedVixen/gVIro-Aim";
 const START_DELAY: Duration = Duration::from_secs(8);
 
 static LATEST: Mutex<Option<String>> = Mutex::new(None);
