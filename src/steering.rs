@@ -224,9 +224,15 @@ unsafe extern "system" fn xinput_get_state_detour(user_index: u32, state: *mut X
 /// cleanly into the driver's left stick without patching game memory.
 pub fn install_xinput_hook() {
     unsafe {
-        let module = GetModuleHandleW(w!("xinput1_4.dll"));
+        let mut module = std::ptr::null_mut();
+        for name in [w!("xinput1_4.dll"), w!("xinput9_1_0.dll"), w!("xinput1_3.dll")] {
+            module = GetModuleHandleW(name);
+            if !module.is_null() {
+                break;
+            }
+        }
         if module.is_null() {
-            tracing::debug!("xinput1_4.dll not loaded; steering XInput hook skipped");
+            tracing::debug!("No XInput DLL loaded; steering XInput hook skipped");
             return;
         }
         let Some(target) = GetProcAddress(module, c"XInputGetState".as_ptr().cast()) else {
@@ -238,7 +244,7 @@ pub fn install_xinput_hook() {
                 if let Err(err) = MinHook::enable_hook(target as *mut c_void) {
                     tracing::warn!(?err, "GyroAim failed to enable XInputGetState steering hook");
                 } else {
-                    tracing::info!("GyroAim hooked xinput1_4.dll!XInputGetState for gyro steering");
+                    tracing::info!("GyroAim hooked XInputGetState for gyro steering");
                 }
             }
             Err(err) => {

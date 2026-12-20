@@ -19,11 +19,11 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect,
-    GetForegroundWindow, GetMessageW, GetWindowThreadProcessId, LoadCursorW, PostMessageW,
-    PostQuitMessage, RegisterClassW, SetForegroundWindow, ShowWindow, TranslateMessage,
-    CW_USEDEFAULT, IDC_ARROW, MSG, SW_SHOW, WM_CLOSE, WM_DESTROY, WM_KEYDOWN, WM_LBUTTONDOWN,
-    WM_MOUSEWHEEL, WM_PAINT, WNDCLASSW, WS_CAPTION, WS_EX_TOPMOST, WS_OVERLAPPED, WS_SYSMENU,
-    WS_VISIBLE,
+    GetForegroundWindow, GetMessageW, GetWindowThreadProcessId, HWND_TOPMOST, LoadCursorW,
+    PostMessageW, PostQuitMessage, RegisterClassW, SetForegroundWindow, SetWindowPos, ShowWindow,
+    TranslateMessage, CW_USEDEFAULT, IDC_ARROW, MSG, SW_SHOW, SWP_NOMOVE, SWP_NOSIZE,
+    SWP_SHOWWINDOW, WM_CLOSE, WM_DESTROY, WM_KEYDOWN, WM_LBUTTONDOWN, WM_MOUSEWHEEL, WM_PAINT,
+    WNDCLASSW, WS_CAPTION, WS_EX_TOPMOST, WS_OVERLAPPED, WS_SYSMENU, WS_VISIBLE,
 };
 use windows_sys::w;
 
@@ -36,6 +36,7 @@ static WINDOW_THREAD_RUNNING: AtomicBool = AtomicBool::new(false);
 
 const ROW_H: i32 = 26;
 const HEADER_H: i32 = 40;
+const STATUS_H: i32 = 24;
 const FOOTER_H: i32 = 34;
 const WIN_W: i32 = 460;
 const ITEM_COUNT: usize = 16;
@@ -50,6 +51,17 @@ const RGB_ACCENT: COLORREF = 0x00FFBE7A;   // #7ABEFF
 
 pub fn is_open() -> bool {
     OPEN.load(Ordering::Acquire)
+}
+
+/// Returns `true` only while the settings window itself has keyboard focus, so
+/// clicking back into the game lets gyro aiming work immediately even if the
+/// `F4` menu stays open for live tuning.
+pub fn is_focused() -> bool {
+    let hwnd = MENU_HWND.load(Ordering::Acquire);
+    if hwnd == 0 || !is_open() {
+        return false;
+    }
+    unsafe { GetForegroundWindow() == hwnd as HWND }
 }
 
 /// Starts the background hotkey watcher thread.
@@ -108,9 +120,10 @@ pub fn toggle() {
 fn open() {
     OPEN.store(true, Ordering::Release);
     let existing = MENU_HWND.load(Ordering::Acquire);
-    if existing != 0 {
+        if existing != 0 {
         unsafe {
             let hwnd = existing as HWND;
+            SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
             ShowWindow(hwnd, SW_SHOW);
             SetForegroundWindow(hwnd);
             InvalidateRect(hwnd, std::ptr::null(), 1);
@@ -219,7 +232,7 @@ fn run_window() {
             lpszClassName: class_name,
         };
         let _ = RegisterClassW(&wc);
-        let client_h = HEADER_H + (ITEM_COUNT as i32) * ROW_H + FOOTER_H;
+        let client_h = HEADER_H + STATUS_H + (ITEM_COUNT as i32) * ROW_H + FOOTER_H;
         let hwnd = CreateWindowExW(
             WS_EX_TOPMOST,
             class_name,
@@ -238,6 +251,7 @@ fn run_window() {
             return;
         }
         MENU_HWND.store(hwnd as isize, Ordering::Release);
+        SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
         ShowWindow(hwnd, SW_SHOW);
         SetForegroundWindow(hwnd);
 
@@ -293,10 +307,20 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             let title = to_wide("GyroAim  •  Live Settings");
             DrawTextW(hdc, title.as_ptr(), title.len() as i32, &mut title_rc, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
 
+            let status_rc = RECT { left: 0, top: HEADER_H, right: rc.right, bottom: HEADER_H + STATUS_H };
+            FillRect(hdc, &status_rc, alt_brush);
+            SetTextColor(hdc, RGB_DIM);
+            let mut st_rc = RECT { left: 16, top: HEADER_H, right: rc.right - 16, bottom: HEADER_H + STATUS_H };
+            let hook_label = crate::hook::status_label();
+            let pad_label = crate::hid::connected_summary();
+            let status_text = to_wide(&format!("Hook: {hook_label}   •   Pad: {pad_label}"));
+            DrawTextW(hdc, status_text.as_ptr(), status_text.len() as i32, &mut st_rc, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+
+            let list_top = HEADER_H + STATUS_H;
             let settings = config::current();
             let sel = SELECTED.load(Ordering::Acquire);
             for i in 0..ITEM_COUNT {
-                let top = HEADER_H + (i as i32) * ROW_H;
+                let top = list_top + (i as i32) * ROW_H;
                 let row_rc = RECT { left: 0, top, right: rc.right, bottom: top + ROW_H };
                 if i == sel {
                     FillRect(hdc, &row_rc, sel_brush);
@@ -315,7 +339,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                 DrawTextW(hdc, vw.as_ptr(), vw.len() as i32, &mut vrc, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
             }
 
-            let ftr_top = HEADER_H + (ITEM_COUNT as i32) * ROW_H;
+            let ftr_top = list_top + (ITEM_COUNT as i32) * ROW_H;
             let ftr_rc = RECT { left: 0, top: ftr_top, right: rc.right, bottom: rc.bottom };
             FillRect(hdc, &ftr_rc, hdr_brush);
             SetTextColor(hdc, RGB_DIM);
@@ -370,13 +394,16 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
         WM_LBUTTONDOWN => {
             let y = ((lparam >> 16) & 0xffff) as i16 as i32;
             let x = (lparam & 0xffff) as i16 as i32;
-            if y >= HEADER_H && y < HEADER_H + (ITEM_COUNT as i32) * ROW_H {
-                let idx = ((y - HEADER_H) / ROW_H) as usize;
-                SELECTED.store(idx, Ordering::Release);
-                let dir = if x < WIN_W * 2 / 3 { -1 } else { 1 };
-                let mut next = config::current();
-                adjust_item(&mut next, idx, dir);
-                config::update_and_save(next);
+            let list_top = HEADER_H + STATUS_H;
+            if y >= list_top && y < list_top + (ITEM_COUNT as i32) * ROW_H {
+                let idx = ((y - list_top) / ROW_H) as usize;
+                let prev = SELECTED.swap(idx, Ordering::AcqRel);
+                if prev == idx || x >= WIN_W - 180 {
+                    let dir = if x < WIN_W - 85 { -1 } else { 1 };
+                    let mut next = config::current();
+                    adjust_item(&mut next, idx, dir);
+                    config::update_and_save(next);
+                }
                 repaint();
             }
             0
@@ -398,6 +425,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
         },
         WM_DESTROY => unsafe {
             OPEN.store(false, Ordering::Release);
+            MENU_HWND.store(0, Ordering::Release);
             PostQuitMessage(0);
             0
         },

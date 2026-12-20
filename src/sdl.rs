@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows_sys::w;
 
-use crate::config::{self, Settings};
+use crate::config;
 use crate::gyro::{ImuCalibration, Motion, Tracker};
 
 const SONY_VID: u16 = 0x054C;
@@ -44,8 +44,13 @@ struct SdlPad {
 }
 
 static SDL_MOTION: LazyLock<Mutex<Option<Motion>>> = LazyLock::new(Mutex::default);
+static HAS_CONNECTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-pub fn start(settings: Settings) {
+pub fn has_connected_pad() -> bool {
+    HAS_CONNECTED.load(std::sync::atomic::Ordering::Acquire)
+}
+
+pub fn start() {
     let _ = std::thread::Builder::new()
         .name("gyro-sdl-poll".into())
         .spawn(move || {
@@ -77,7 +82,7 @@ pub fn start(settings: Settings) {
                 }
                 if last_scan.elapsed() >= Duration::from_secs(2) {
                     last_scan = Instant::now();
-                    rescan(&api, &mut pads, settings);
+                    rescan(&api, &mut pads);
                 }
                 let now = Instant::now();
                 for pad in &mut pads {
@@ -111,7 +116,7 @@ pub fn take_gyro() -> [f32; 2] {
         .unwrap_or([0.0; 2])
 }
 
-fn rescan(api: &SdlApi, pads: &mut Vec<SdlPad>, settings: Settings) {
+fn rescan(api: &SdlApi, pads: &mut Vec<SdlPad>) {
     let mut count = 0i32;
     let ptr = unsafe { (api.get_gamepads)(&mut count) };
     if ptr.is_null() {
@@ -160,10 +165,11 @@ fn rescan(api: &SdlApi, pads: &mut Vec<SdlPad>, settings: Settings) {
         pads.push(SdlPad {
             id,
             handle,
-            tracker: Tracker::new(ImuCalibration::default(), settings),
+            tracker: Tracker::new(ImuCalibration::default(), config::current()),
             has_accel,
         });
     }
+    HAS_CONNECTED.store(!pads.is_empty(), std::sync::atomic::Ordering::Release);
 }
 
 fn load_existing_sdl() -> Option<SdlApi> {

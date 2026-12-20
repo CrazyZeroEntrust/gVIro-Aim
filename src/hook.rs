@@ -23,6 +23,16 @@ const STALE_US: u64 = 100_000;
 
 static ORIG_LOOK_PULL: AtomicUsize = AtomicUsize::new(0);
 static START_TIME: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+static HOOK_STATE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+static FIRST_TICK_LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn status_label() -> &'static str {
+    match HOOK_STATE.load(Ordering::Acquire) {
+        1 => "OK",
+        2 => "Failed",
+        _ => "Waiting...",
+    }
+}
 
 thread_local! {
     static CALL_STACK: RefCell<Vec<(u64, u64)>> = const { RefCell::new(Vec::new()) };
@@ -72,6 +82,9 @@ unsafe extern "C" fn on_look_return() -> u64 {
 }
 
 fn apply_gyro(block: u64) {
+    if !FIRST_TICK_LOGGED.swap(true, Ordering::AcqRel) {
+        tracing::info!("GyroAim look_pull hook fired (camera loop active)");
+    }
     let block_locked = unsafe {
         let count = (block as *const u8).add(0x34c).cast::<u32>().read_unaligned();
         let s20 = (block as *const u8).add(0x20).cast::<f32>().read_unaligned();
@@ -238,7 +251,12 @@ pub fn wait_and_install() -> Result<usize, String> {
             .map_err(|e| format!("MinHook enable_hook failed: {e:?}"))?;
     }
     game::set_title_base(base);
+    HOOK_STATE.store(1, Ordering::Release);
     Ok(base)
+}
+
+pub fn mark_failed() {
+    HOOK_STATE.store(2, Ordering::Release);
 }
 
 fn find_title_base() -> Option<usize> {

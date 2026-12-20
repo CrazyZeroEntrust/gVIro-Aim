@@ -70,6 +70,8 @@ fn init(module_raw: usize) {
         "{NAME} initialized"
     );
     menu::start();
+    hid::start();
+    sdl::start();
     if !settings.enabled {
         tracing::info!("{NAME} started disabled (press {} to enable live)", config::format_vk(settings.menu_vk));
     }
@@ -79,14 +81,13 @@ fn init(module_raw: usize) {
             tracing::info!(base = format_args!("{base:#x}"), "{NAME} hooked look_pull (build 1.0.2.1)");
         }
         Err(err) => {
+            hook::mark_failed();
             tracing::warn!(%err, "{NAME} could not install look_pull hook; staying idle");
             return;
         }
     }
 
     steering::install_xinput_hook();
-    hid::start(settings);
-    sdl::start(settings);
 
     loop {
         let cur = config::current();

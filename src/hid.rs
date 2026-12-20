@@ -25,7 +25,7 @@ use windows_sys::Win32::Storage::FileSystem::{
 use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, GetOverlappedResultEx, OVERLAPPED};
 use windows_sys::Win32::System::Threading::CreateEventW;
 
-use crate::config::{self, Settings};
+use crate::config;
 use crate::gyro::{self, ImuCalibration, Motion, Sony, Tracker};
 use crate::steering;
 use crate::touchpad;
@@ -35,6 +35,7 @@ const QUIET_MS: u32 = 250;
 
 struct Pad {
     id: u64,
+    name: &'static str,
     path: Vec<u16>,
     mac: Option<[u8; 6]>,
     last_report: Option<Instant>,
@@ -44,11 +45,22 @@ struct Pad {
 static PADS: LazyLock<Mutex<Vec<Pad>>> = LazyLock::new(Mutex::default);
 static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-pub fn start(settings: Settings) {
+pub fn connected_summary() -> String {
+    let pads = PADS.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(p) = pads.iter().find(|p| p.last_report.is_some()).or_else(|| pads.first()) {
+        p.name.to_string()
+    } else if crate::sdl::has_connected_pad() {
+        "SDL3 pad".to_string()
+    } else {
+        "None".to_string()
+    }
+}
+
+pub fn start() {
     let _ = std::thread::Builder::new()
         .name("gyro-hid-scan".into())
         .spawn(move || loop {
-            scan(settings);
+            scan();
             std::thread::sleep(SCAN_INTERVAL);
         });
 }
@@ -73,7 +85,7 @@ pub fn take_gyro() -> [f32; 2] {
     delta
 }
 
-fn scan(settings: Settings) {
+fn scan() {
     for path in hid_paths() {
         let lower = String::from_utf16_lossy(&path).to_ascii_lowercase();
         if !lower.contains("054c") {
@@ -117,6 +129,7 @@ fn scan(settings: Settings) {
                 let id = NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 pads.push(Pad {
                     id,
+                    name: kind.name(),
                     path: path.clone(),
                     mac,
                     last_report: None,
@@ -129,9 +142,10 @@ fn scan(settings: Settings) {
             unsafe { CloseHandle(handle) };
             continue;
         };
-        tracing::info!(pad = kind.name(), bluetooth, got_full, "GyroAim connected Sony HID pad");
-        let tracker = Tracker::new(cal, settings);
-        let tilt = steering::Tilt::from_settings(settings);
+        tracing::info!(pad = kind.name(), bluetooth, got_full, input_len, feat_len, "GyroAim connected Sony HID pad");
+        let latest = config::current();
+        let tracker = Tracker::new(cal, latest);
+        let tilt = steering::Tilt::from_settings(latest);
         let raw = handle as usize;
         if std::thread::Builder::new()
             .name("gyro-hid-reader".into())
@@ -157,6 +171,8 @@ fn read_loop(
     mut tilt: steering::Tilt,
 ) {
     let mut last_rev = config::revision();
+    let mut last_full_retry = Instant::now();
+    let mut logged_short = false;
     let mut buf = vec![0u8; input_len];
     let event = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
     if !event.is_null() {
@@ -168,6 +184,7 @@ fn read_loop(
                 ReadFile(handle, buf.as_mut_ptr(), buf.len() as u32, std::ptr::null_mut(), &mut overlapped)
             };
             if started == 0 && unsafe { GetLastError() } != ERROR_IO_PENDING {
+                tracing::warn!(pad = kind.name(), error = unsafe { GetLastError() }, "GyroAim HID ReadFile failed");
                 break;
             }
             let done = loop {
@@ -189,6 +206,18 @@ fn read_loop(
             let report = &buf[..got as usize];
             if dongle && report.len() >= 64 && report[0] == 0x01 && report[31] & 0x04 != 0 {
                 continue;
+            }
+            // Retry switching Bluetooth pads to full sensor reports (0x11 / 0x31) if still receiving short 0x01 packets.
+            if bluetooth && report.first() == Some(&0x01) {
+                if !logged_short {
+                    logged_short = true;
+                    tracing::warn!(pad = kind.name(), len = report.len(), "GyroAim BT pad sending short 0x01 report without IMU; retrying full report feature");
+                }
+                if last_full_retry.elapsed() >= Duration::from_secs(2) {
+                    last_full_retry = Instant::now();
+                    let mut feat = vec![0u8; 64];
+                    let _ = feature(handle, kind.full_reports_feature(), &mut feat);
+                }
             }
             if let Some((l2, r3)) = parse_l2_r3(kind, report, bluetooth) {
                 let rev = config::revision();
