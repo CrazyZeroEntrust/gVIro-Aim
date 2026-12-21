@@ -101,3 +101,9 @@
 # the source is held; sent only while the game window is in front.
 # any.btn21 = NONE+LMB        # right trackpad click = left mouse click
 # any.btn20 = NONE+RMB
+
+# Mouse sensitivity per context: multiplies mouse_sensitivity while in those contexts.
+# mouse_scale.menu = 0.4                  # slower in the pause menu / map
+# mouse_scale.foot+driving+wheel = 1.0
+# Combine any contexts with + in rules too:
+# foot+driving+wheel.btn16 = A

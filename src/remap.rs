@@ -256,6 +256,8 @@ pub struct RemapConfig {
     radio_hud: Option<u32>,
     probe_hud: bool,
     mouse: MouseCfg,
+    /// `mouse_scale.<contexts> = 0.4`: multiplies the mouse sensitivity in those contexts (last match wins).
+    mouse_scales: Vec<(CtxMatch, f32)>,
     tap_ms: u32,
     /// Jitter filter for trackpad positions (see `filter_touch`).
     smooth_ms: f32,
@@ -294,6 +296,24 @@ pub fn context(g: GameCtx) -> Ctx {
     } else {
         Ctx::Foot
     }
+}
+
+/// `driving+radio`, `any`, ...: Err carries the unknown name.
+fn parse_ctx(raw: &str) -> Result<CtxMatch, String> {
+    let mut mask = 0u8;
+    let mut any = false;
+    for name in raw.split('+') {
+        match name.trim() {
+            "any" => any = true,
+            "foot" => mask |= ctx_bit(Ctx::Foot),
+            "driving" => mask |= ctx_bit(Ctx::Driving),
+            "radio" => mask |= ctx_bit(Ctx::Radio),
+            "wheel" => mask |= ctx_bit(Ctx::Wheel),
+            "menu" => mask |= ctx_bit(Ctx::Menu),
+            other => return Err(other.to_string()),
+        }
+    }
+    Ok(if any { CtxMatch::Any } else { CtxMatch::Set(mask) })
 }
 
 fn parse_source(raw: &str) -> Option<Source> {
@@ -453,6 +473,14 @@ pub fn parse(text: &str) -> (RemapConfig, Vec<String>) {
             }
             continue;
         }
+        if let Some(ctxs) = key.strip_prefix("mouse_scale.") {
+            match (parse_ctx(ctxs), val.parse::<f32>().ok().filter(|v| v.is_finite() && (0.0..=20.0).contains(v))) {
+                (Ok(c), Some(v)) => cfg.mouse_scales.push((c, v)),
+                (Err(other), _) => warnings.push(format!("line {}: unknown context '{other}' in {key}", n + 1)),
+                (_, None) => warnings.push(format!("line {}: {key} must be a number from 0 to 20 (1 = unchanged)", n + 1)),
+            }
+            continue;
+        }
         if key == "tap_ms" {
             match val.parse::<u32>().ok().filter(|v| (10..=1000).contains(v)) {
                 Some(v) => cfg.tap_ms = v,
@@ -479,25 +507,13 @@ pub fn parse(text: &str) -> (RemapConfig, Vec<String>) {
             warnings.push(format!("line {}: key must look like [shift+]<ctx>.<source>", n + 1));
             continue;
         };
-        let mut mask = 0u8;
-        let mut any = false;
-        let mut bad = None;
-        for name in ctx.split('+') {
-            match name.trim() {
-                "any" => any = true,
-                "foot" => mask |= ctx_bit(Ctx::Foot),
-                "driving" => mask |= ctx_bit(Ctx::Driving),
-                "radio" => mask |= ctx_bit(Ctx::Radio),
-                "wheel" => mask |= ctx_bit(Ctx::Wheel),
-                "menu" => mask |= ctx_bit(Ctx::Menu),
-                other => bad = Some(other.to_string()),
+        let ctx = match parse_ctx(ctx) {
+            Ok(c) => c,
+            Err(other) => {
+                warnings.push(format!("line {}: unknown context '{other}' (any|foot|driving|radio|wheel|menu, join with +)", n + 1));
+                continue;
             }
-        }
-        if let Some(other) = bad {
-            warnings.push(format!("line {}: unknown context '{other}' (any|foot|driving|radio|wheel|menu, join with +)", n + 1));
-            continue;
-        }
-        let ctx = if any { CtxMatch::Any } else { CtxMatch::Set(mask) };
+        };
         let lower = val.to_ascii_lowercase();
         let (mut tap, mut toggle, mut off, mut val) = (false, false, None, val);
         if lower.starts_with("tap:") {
@@ -1013,7 +1029,12 @@ pub fn mouse_step(g: GameCtx) {
         }
     }
     send_mouse_buttons(ev.target.mbuttons);
-    let (dx, dy) = mouse_delta(&mut MOUSE.lock().unwrap_or_else(|e| e.into_inner()), cfg.mouse, ev.mouse_pads, touch, &xy);
+    let mut mcfg = cfg.mouse;
+    if let Some((_, k)) = cfg.mouse_scales.iter().rev().find(|(c, _)| c.matches(context(g))) {
+        mcfg.sens_x *= k;
+        mcfg.sens_y *= k;
+    }
+    let (dx, dy) = mouse_delta(&mut MOUSE.lock().unwrap_or_else(|e| e.into_inner()), mcfg, ev.mouse_pads, touch, &xy);
     if (dx != 0 || dy != 0) && game_in_front() {
         send_mouse_move(dx, dy);
     }
@@ -1458,5 +1479,22 @@ nope.btn1 = A
         assert_eq!(evaluate(&cfg, Ctx::Driving, 1 << 20, 0).target.mbuttons, 0);
         assert_eq!(evaluate(&cfg, Ctx::Foot, 0, 1).target.mbuttons, 1);
         assert_eq!(evaluate(&cfg, Ctx::Foot, 0, 0).target.mbuttons, 0);
+    }
+
+    #[test]
+    fn mouse_scale_per_context_and_combined_contexts() {
+        let (cfg, warns) = parse(
+            "mouse_scale.menu = 0.4\nmouse_scale.foot+driving+wheel = 1.5\nmouse_scale.bogus = 2\nmouse_scale.menu = x\nfoot+driving+wheel.btn16 = A\n",
+        );
+        assert_eq!(warns.len(), 2, "{warns:?}");
+        let k = |c: Ctx| cfg.mouse_scales.iter().rev().find(|(m, _)| m.matches(c)).map(|(_, k)| *k);
+        assert_eq!(k(Ctx::Menu), Some(0.4));
+        assert_eq!(k(Ctx::Wheel), Some(1.5));
+        assert_eq!(k(Ctx::Driving), Some(1.5));
+        assert_eq!(k(Ctx::Radio), None);
+        for c in [Ctx::Foot, Ctx::Driving, Ctx::Wheel] {
+            assert_eq!(evaluate(&cfg, c, 1 << 16, 0).target.buttons, XI_A);
+        }
+        assert_eq!(evaluate(&cfg, Ctx::Menu, 1 << 16, 0).target.buttons, 0);
     }
 }
