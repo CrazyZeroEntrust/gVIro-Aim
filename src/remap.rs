@@ -82,7 +82,21 @@ pub enum Ctx {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum CtxMatch {
     Any,
-    Only(Ctx),
+    /// One or more contexts joined with `+` in the ini (e.g. `driving+radio`); bit = `Ctx` as u8.
+    Set(u8),
+}
+
+fn ctx_bit(c: Ctx) -> u8 {
+    1 << (c as u8)
+}
+
+impl CtxMatch {
+    fn matches(self, ctx: Ctx) -> bool {
+        match self {
+            CtxMatch::Any => true,
+            CtxMatch::Set(m) => m & ctx_bit(ctx) != 0,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -320,18 +334,25 @@ pub fn parse(text: &str) -> (RemapConfig, Vec<String>) {
             warnings.push(format!("line {}: key must look like [shift+]<ctx>.<source>", n + 1));
             continue;
         };
-        let ctx = match ctx {
-            "any" => CtxMatch::Any,
-            "foot" => CtxMatch::Only(Ctx::Foot),
-            "driving" => CtxMatch::Only(Ctx::Driving),
-            "radio" => CtxMatch::Only(Ctx::Radio),
-            "wheel" => CtxMatch::Only(Ctx::Wheel),
-            "menu" => CtxMatch::Only(Ctx::Menu),
-            other => {
-                warnings.push(format!("line {}: unknown context '{other}' (any|foot|driving|menu)", n + 1));
-                continue;
+        let mut mask = 0u8;
+        let mut any = false;
+        let mut bad = None;
+        for name in ctx.split('+') {
+            match name.trim() {
+                "any" => any = true,
+                "foot" => mask |= ctx_bit(Ctx::Foot),
+                "driving" => mask |= ctx_bit(Ctx::Driving),
+                "radio" => mask |= ctx_bit(Ctx::Radio),
+                "wheel" => mask |= ctx_bit(Ctx::Wheel),
+                "menu" => mask |= ctx_bit(Ctx::Menu),
+                other => bad = Some(other.to_string()),
             }
-        };
+        }
+        if let Some(other) = bad {
+            warnings.push(format!("line {}: unknown context '{other}' (any|foot|driving|radio|wheel|menu, join with +)", n + 1));
+            continue;
+        }
+        let ctx = if any { CtxMatch::Any } else { CtxMatch::Set(mask) };
         let lower = val.to_ascii_lowercase();
         let (mut tap, mut toggle, mut off, mut val) = (false, false, None, val);
         if lower.starts_with("tap:") {
@@ -428,10 +449,7 @@ pub fn evaluate_xy(
     let mut out = Eval::default();
     let taps = TAP_ACTIVE.load(Ordering::Acquire);
     for (idx, rule) in cfg.rules.iter().enumerate() {
-        let ctx_ok = match rule.ctx {
-            CtxMatch::Any => true,
-            CtxMatch::Only(c) => c == ctx,
-        };
+        let ctx_ok = rule.ctx.matches(ctx);
         if !ctx_ok || rule.shifted != shift_held {
             continue;
         }
@@ -623,10 +641,7 @@ fn tap_update(
         if !r.tap && !r.toggle {
             continue;
         }
-        let ctx_ok = match r.ctx {
-            CtxMatch::Any => true,
-            CtxMatch::Only(c) => c == ctx,
-        };
+        let ctx_ok = r.ctx.matches(ctx);
         let bit = 1u64 << i;
         if r.toggle {
             // Leaving the rule's context or shift layer (e.g. getting out of the car) drops the hold.
@@ -1024,5 +1039,23 @@ nope.btn1 = A
         assert_eq!(context(GameCtx::from_state(true, false, true, false, false)), Ctx::Menu);
         // a separately detected radio still works
         assert_eq!(context(GameCtx::from_state(true, true, false, true, false)), Ctx::Radio);
+    }
+
+    #[test]
+    fn rules_can_span_several_contexts_and_toggles_survive_between_them() {
+        let (cfg, warns) = parse("driving+radio.btn16 = toggle:A\nfoot+bogus.btn17 = B\n");
+        assert_eq!(warns.len(), 1, "{warns:?}");
+        let mut st = TapState::new();
+        let t = Instant::now();
+        let run = |st: &mut TapState, ctx, b| tap_update(st, &cfg, ctx, b, 0, t);
+        let g16 = 1u32 << 16;
+        assert_eq!(run(&mut st, Ctx::Driving, g16), 1);
+        assert_eq!(run(&mut st, Ctx::Driving, 0), 1);
+        assert_eq!(run(&mut st, Ctx::Radio, 0), 1); // radio wheel opens: still held
+        assert_eq!(run(&mut st, Ctx::Driving, 0), 1);
+        assert_eq!(run(&mut st, Ctx::Radio, g16), 0); // pressed again inside the radio wheel: off
+        assert_eq!(evaluate(&parse("driving+radio.btn1 = X\n").0, Ctx::Radio, 1 << 1, 0).target.buttons, XI_X);
+        assert_eq!(evaluate(&parse("driving+radio.btn1 = X\n").0, Ctx::Foot, 1 << 1, 0).target.buttons, 0);
+        assert_eq!(run(&mut st, Ctx::Foot, g16), 0); // outside both contexts: nothing
     }
 }

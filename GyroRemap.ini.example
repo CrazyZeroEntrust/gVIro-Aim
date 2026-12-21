@@ -69,3 +69,8 @@
 # radio vs wheel: a wheel that opens while you are in the driver seat is the
 # radio wheel (radio.<source>); on foot it is the weapon wheel (wheel.<source>).
 # radio.touch0 = LSTICK
+
+# Several contexts at once: join them with +. A toggle stays held while you
+# move between them (e.g. open the radio wheel while driving).
+# driving+radio.btn16 = toggle:RT
+# foot+driving.btn17 = LB
