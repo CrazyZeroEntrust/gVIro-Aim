@@ -160,6 +160,24 @@ impl Default for MouseCfg {
 /// Pixels for a full-width swipe at sensitivity 1.0.
 const MOUSE_PX_PER_PAD: f32 = 1200.0;
 
+impl GameCtx {
+    /// Builds the context from the raw game state. `seat` is "in the driver
+    /// seat", read even while the wheel has the game blocked. In this build the
+    /// radio wheel is the same HUD component as the weapon wheel, so a wheel that
+    /// opens while you are in the driver seat counts as the radio wheel
+    /// (`radio` set, `wheel` and `blocked` cleared). A separately detected radio
+    /// (`radio_hud`) is honoured too.
+    pub fn from_state(seat: bool, driving: bool, paused: bool, radio_hud: bool, wheel_hud: bool) -> Self {
+        let radio_by_seat = wheel_hud && seat;
+        GameCtx {
+            driving,
+            blocked: paused && !radio_by_seat,
+            radio: radio_hud || radio_by_seat,
+            wheel: wheel_hud && !radio_by_seat,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct RemapConfig {
     radio_hud: Option<u32>,
@@ -992,5 +1010,19 @@ nope.btn1 = A
         TAP_ACTIVE.store(2, Ordering::Release);
         assert_eq!(evaluate(&cfg, Ctx::Foot, 0, 0).target.buttons, XI_B); // stays pressed after release
         TAP_ACTIVE.store(0, Ordering::Release);
+    }
+
+    #[test]
+    fn wheel_opened_in_the_driver_seat_is_the_radio() {
+        // on foot, weapon wheel
+        assert_eq!(context(GameCtx::from_state(false, false, true, false, true)), Ctx::Wheel);
+        // driving, wheel opens (game is blocked, driving flag drops): radio
+        assert_eq!(context(GameCtx::from_state(true, false, true, false, true)), Ctx::Radio);
+        // driving, nothing open
+        assert_eq!(context(GameCtx::from_state(true, true, false, false, false)), Ctx::Driving);
+        // pause menu in the car stays a menu
+        assert_eq!(context(GameCtx::from_state(true, false, true, false, false)), Ctx::Menu);
+        // a separately detected radio still works
+        assert_eq!(context(GameCtx::from_state(true, true, false, true, false)), Ctx::Radio);
     }
 }

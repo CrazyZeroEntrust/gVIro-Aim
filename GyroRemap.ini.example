@@ -65,3 +65,7 @@
 # context (e.g. getting out of the car) releases it too.
 # driving.btn16 = toggle:RT            # btn16 on / off
 # driving.btn17 = toggle(btn19):LB     # btn17 holds LB, btn19 (or btn17 again) releases
+
+# radio vs wheel: a wheel that opens while you are in the driver seat is the
+# radio wheel (radio.<source>); on foot it is the weapon wheel (wheel.<source>).
+# radio.touch0 = LSTICK

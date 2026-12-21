@@ -121,7 +121,10 @@ fn init(module_raw: usize) {
         }
         let cur = config::current();
         let (driving, blocked) = game::refresh_context();
-        let (radio, wheel) = (gyro::radio_open(), gyro::weapon_wheel());
+        let (radio, wheel) = {
+            let gc = gyro::game_ctx();
+            (gc.radio, gc.wheel)
+        };
         if last_ctx != Some((driving, blocked, radio, wheel)) {
             last_ctx = Some((driving, blocked, radio, wheel));
             tracing::info!(driving, blocked, radio, wheel, "GyroAim context changed");

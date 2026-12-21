@@ -163,6 +163,7 @@ pub fn refresh_context() -> (bool, bool) {
     gyro::set_world_paused(blocked);
     if blocked {
         gyro::set_driving_seat(false);
+        gyro::set_seat_raw(in_driving_seat_in(base).unwrap_or(false));
         gyro::set_weapon_held(false);
         gyro::set_radio_open(false);
         gyro::set_weapon_wheel(weapon_wheel_open_in(base));
@@ -170,6 +171,7 @@ pub fn refresh_context() -> (bool, bool) {
     }
     let driving = in_driving_seat_in(base).unwrap_or(false);
     gyro::set_driving_seat(driving);
+    gyro::set_seat_raw(driving);
     gyro::set_weapon_wheel(false);
     gyro::set_radio_open(radio_open_in(base));
     gyro::set_weapon_held(holding_weapon_in(base).unwrap_or(false));

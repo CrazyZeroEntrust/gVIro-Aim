@@ -63,6 +63,12 @@ static WEAPON_DETECTION_READY: AtomicBool = AtomicBool::new(false);
 static WORLD_PAUSED: AtomicBool = AtomicBool::new(false);
 static RADIO_OPEN: AtomicBool = AtomicBool::new(false);
 static WEAPON_WHEEL: AtomicBool = AtomicBool::new(false);
+/// Driver seat, kept up to date even while the game is blocked (for the radio-wheel context).
+static SEAT_RAW: AtomicBool = AtomicBool::new(false);
+
+pub fn set_seat_raw(seat: bool) {
+    SEAT_RAW.store(seat, Ordering::Release);
+}
 
 pub fn set_driving_seat(driving: bool) {
     DRIVING_SEAT.store(driving, Ordering::Release);
@@ -91,12 +97,13 @@ pub fn weapon_wheel() -> bool {
 
 /// Everything the remap layer needs to know about the game, in one value.
 pub fn game_ctx() -> crate::remap::GameCtx {
-    crate::remap::GameCtx {
-        driving: driving_seat(),
-        blocked: world_paused(),
-        radio: radio_open(),
-        wheel: weapon_wheel(),
-    }
+    crate::remap::GameCtx::from_state(
+        SEAT_RAW.load(Ordering::Acquire),
+        driving_seat(),
+        world_paused(),
+        radio_open(),
+        weapon_wheel(),
+    )
 }
 
 pub fn set_radio_open(open: bool) {
