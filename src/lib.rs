@@ -17,6 +17,7 @@ pub mod remap;
 pub mod sdl;
 pub mod steering;
 pub mod touchpad;
+pub mod trackpad_haptics;
 pub mod update;
 
 use std::ffi::c_void;

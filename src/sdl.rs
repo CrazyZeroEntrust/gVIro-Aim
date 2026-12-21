@@ -222,12 +222,16 @@ pub fn start() {
                 }
                 remap::publish_sdl(all_buttons, all_touch, all_xy);
                 remap::mouse_step(crate::gyro::game_ctx());
-                if let Some((low, high, ms)) = remap::take_haptic()
-                    && let Some(rumble) = api.rumble
-                {
-                    // Short pulses on pads with touchpads (the Steam Controller's trackpad "haptics").
-                    for pad in pads.iter().filter(|p| p.touchpads > 0) {
-                        unsafe { rumble(pad.handle, low, high, ms) };
+                for pulse in remap::take_haptic() {
+                    let mode = remap::haptic_mode();
+                    // 0 = trackpad actuators (rumble if they are not reachable), 1 = rumble, 2 = both.
+                    let sent_pad = mode != 1 && crate::trackpad_haptics::send(pulse.side, pulse.click, pulse.strength);
+                    let use_rumble = mode == 1 || mode == 2 || !sent_pad || !crate::trackpad_haptics::working();
+                    if use_rumble && let Some(rumble) = api.rumble {
+                        let (low, high) = remap::rumble_levels(&pulse);
+                        for pad in pads.iter().filter(|p| p.touchpads > 0) {
+                            unsafe { rumble(pad.handle, low, high, pulse.ms) };
+                        }
                     }
                 }
                 std::thread::sleep(Duration::from_millis(4));

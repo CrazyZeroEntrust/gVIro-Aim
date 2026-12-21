@@ -92,3 +92,12 @@
 # haptic_buttons = btn20, btn21
 # haptic_slide = 0.15
 # haptic_slide_step = 0.05
+
+# haptic_mode: trackpad (default; the pad's own actuators, falls back to the
+# controller's rumble if they can't be reached), rumble, or both.
+# haptic_mode = trackpad
+
+# Real mouse clicks: LMB / RMB / MMB (also MOUSE1 / MOUSE2 / MOUSE3). Held while
+# the source is held; sent only while the game window is in front.
+# any.btn21 = NONE+LMB        # right trackpad click = left mouse click
+# any.btn20 = NONE+RMB

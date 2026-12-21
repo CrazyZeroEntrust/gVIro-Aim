@@ -170,6 +170,8 @@ pub struct Target {
     pub rstick: bool,
     /// Send the touchpad's finger movement to the game as real mouse movement.
     pub mouse: bool,
+    /// Real mouse buttons: bit 0 left, 1 right, 2 middle (`LMB` / `RMB` / `MMB`).
+    pub mbuttons: u8,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -263,6 +265,8 @@ pub struct RemapConfig {
     haptic_click_ms: u32,
     haptic_slide: f32,
     haptic_step: f32,
+    /// 0 = trackpad actuators (falls back to rumble), 1 = rumble only, 2 = both.
+    haptic_mode: u8,
     /// Bit n = SDL button n gives click feedback when it has an action.
     haptic_buttons: u32,
     shift: Option<Source>,
@@ -326,6 +330,9 @@ fn parse_target(raw: &str) -> Option<(Target, bool)> {
             "LSTICK" => t.lstick = true,
             "RSTICK" => t.rstick = true,
             "MOUSE" => t.mouse = true,
+            "LMB" | "MOUSE1" => t.mbuttons |= 1,
+            "RMB" | "MOUSE2" => t.mbuttons |= 2,
+            "MMB" | "MOUSE3" => t.mbuttons |= 4,
             "LT" | "L2" => t.lt = true,
             "RT" | "R2" => t.rt = true,
             _ => return None,
@@ -343,6 +350,7 @@ pub fn parse(text: &str) -> (RemapConfig, Vec<String>) {
         haptic_click_ms: 40,
         haptic_slide: 0.15,
         haptic_step: 0.05,
+        haptic_mode: 0,
         haptic_buttons: (1 << 20) | (1 << 21),
         ..RemapConfig::default()
     };
@@ -403,6 +411,15 @@ pub fn parse(text: &str) -> (RemapConfig, Vec<String>) {
                 Some(v) if key == "haptic_click" => cfg.haptic_click = v,
                 Some(v) => cfg.haptic_slide = v,
                 None => warnings.push(format!("line {}: {key} must be 0 (off) to 1", n + 1)),
+            }
+            continue;
+        }
+        if key == "haptic_mode" {
+            match val.to_ascii_lowercase().as_str() {
+                "trackpad" => cfg.haptic_mode = 0,
+                "rumble" => cfg.haptic_mode = 1,
+                "both" => cfg.haptic_mode = 2,
+                _ => warnings.push(format!("line {}: haptic_mode must be trackpad, rumble or both", n + 1)),
             }
             continue;
         }
@@ -592,6 +609,7 @@ pub fn evaluate_xy(
             out.target.lstick |= rule.target.lstick;
             out.target.rstick |= rule.target.rstick;
             out.target.mouse |= rule.target.mouse;
+            out.target.mbuttons |= rule.target.mbuttons;
             if let Source::Touch(n) = rule.source {
                 if rule.target.mouse {
                     out.mouse_pads |= 1u32 << n;
@@ -831,25 +849,38 @@ impl HapticState {
 }
 
 static HAPTICS: Mutex<HapticState> = Mutex::new(HapticState::new());
-/// Strongest rumble asked for since the SDL thread last took it: (low, high, ms).
-static HAPTIC_OUT: Mutex<Option<(u16, u16, u32)>> = Mutex::new(None);
-
-/// Takes the pending rumble pulse, if any (called by the SDL poll thread).
-pub fn take_haptic() -> Option<(u16, u16, u32)> {
-    HAPTIC_OUT.lock().unwrap_or_else(|e| e.into_inner()).take()
+/// One haptic pulse the SDL thread should play.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Pulse {
+    /// 0 = left trackpad, 1 = right trackpad, 2 = both.
+    pub side: u8,
+    /// A click (strong) rather than a tick (light).
+    pub click: bool,
+    /// 0..=1.
+    pub strength: f32,
+    /// Length for the plain-rumble fallback.
+    pub ms: u32,
 }
 
-fn rumble(strength: f32, ms: u32, low_share: f32) -> (u16, u16, u32) {
-    let v = strength.clamp(0.0, 1.0) * f32::from(u16::MAX);
-    ((v * low_share) as u16, v as u16, ms)
+/// Pulses asked for since the SDL thread last took them.
+static HAPTIC_OUT: Mutex<Vec<Pulse>> = Mutex::new(Vec::new());
+
+/// Takes the pending pulses (called by the SDL poll thread).
+pub fn take_haptic() -> Vec<Pulse> {
+    std::mem::take(&mut *HAPTIC_OUT.lock().unwrap_or_else(|e| e.into_inner()))
 }
 
-/// Pure core of the trackpad haptics. Returns a rumble pulse `(low, high, ms)`
-/// when (a) a click source (`haptic_buttons`, default the trackpad clicks) was
+/// Rumble motors for the fallback: `(low, high)` 0..=65535.
+pub fn rumble_levels(p: &Pulse) -> (u16, u16) {
+    let v = p.strength.clamp(0.0, 1.0) * f32::from(u16::MAX);
+    (if p.click { (v * 0.7) as u16 } else { 0 }, v as u16)
+}
+
+/// Pure core of the trackpad haptics. Returns the pulses to play when
+/// (a) a click source (`haptic_buttons`, default the trackpad clicks) was
 /// just pressed AND some rule in the current context gives it an action, or
 /// (b) a finger on a pad that drives MOUSE / LSTICK / RSTICK has slid another
 /// `haptic_slide_step` of the pad (a light tick, like a detent).
-#[allow(clippy::too_many_arguments)]
 fn haptic_update(
     st: &mut HapticState,
     cfg: &RemapConfig,
@@ -858,28 +889,29 @@ fn haptic_update(
     touch: u32,
     xy: &[(f32, f32); MAX_TOUCHPADS as usize],
     ev: &Eval,
-) -> Option<(u16, u16, u32)> {
-    let mut out: Option<(u16, u16, u32)> = None;
-    let merge = |out: &mut Option<(u16, u16, u32)>, p: (u16, u16, u32)| {
-        *out = Some(match *out {
-            Some(o) => (o.0.max(p.0), o.1.max(p.1), o.2.max(p.2)),
-            None => p,
-        });
-    };
-    // Click feedback
+) -> Vec<Pulse> {
+    let mut out = Vec::new();
+    // Click feedback: btn20 is the left trackpad, btn21 the right one; other sources use both.
     let shift_held = cfg.shift.is_some_and(|s| pressed(s, buttons, touch));
     let down = buttons & cfg.haptic_buttons;
     let fresh = down & !st.click_was;
     st.click_was = down;
     if fresh != 0 && cfg.haptic_click > 0.0 {
-        let has_action = cfg.rules.iter().any(|r| {
-            matches!(r.source, Source::Btn(b) if fresh & (1u32 << b) != 0)
-                && r.ctx.matches(ctx)
-                && r.shifted == shift_held
-                && r.target != Target::default()
-        });
-        if has_action {
-            merge(&mut out, rumble(cfg.haptic_click, cfg.haptic_click_ms, 0.7));
+        for b in 0..32u8 {
+            if fresh & (1u32 << b) == 0 {
+                continue;
+            }
+            let has_action = cfg.rules.iter().any(|r| {
+                r.source == Source::Btn(b) && r.ctx.matches(ctx) && r.shifted == shift_held && r.target != Target::default()
+            });
+            if has_action {
+                let side = match b {
+                    20 => 0,
+                    21 => 1,
+                    _ => 2,
+                };
+                out.push(Pulse { side, click: true, strength: cfg.haptic_click, ms: cfg.haptic_click_ms });
+            }
         }
     }
     // Slide feedback
@@ -894,7 +926,7 @@ fn haptic_update(
             st.acc[n] += (xy[n].0 - l.0).hypot(xy[n].1 - l.1);
             if st.acc[n] >= cfg.haptic_step && cfg.haptic_slide > 0.0 {
                 st.acc[n] %= cfg.haptic_step;
-                merge(&mut out, rumble(cfg.haptic_slide, 12, 0.0));
+                out.push(Pulse { side: if n < 2 { n as u8 } else { 2 }, click: false, strength: cfg.haptic_slide, ms: 12 });
             }
         }
         st.last[n] = Some(xy[n]);
@@ -948,6 +980,7 @@ fn mouse_delta(
 pub fn mouse_step(g: GameCtx) {
     let cfg = CONFIG.read().unwrap_or_else(|e| e.into_inner());
     if cfg.is_empty() {
+        send_mouse_buttons(0);
         return;
     }
     let touch = SDL_TOUCH.load(Ordering::Acquire);
@@ -964,7 +997,7 @@ pub fn mouse_step(g: GameCtx) {
     );
     let xy = *TOUCH_XY.lock().unwrap_or_else(|e| e.into_inner());
     let ev = evaluate_xy(&cfg, context(g), SDL_BUTTONS.load(Ordering::Acquire), touch, &xy);
-    if let Some(p) = haptic_update(
+    let pulses = haptic_update(
         &mut HAPTICS.lock().unwrap_or_else(|e| e.into_inner()),
         &cfg,
         context(g),
@@ -972,18 +1005,61 @@ pub fn mouse_step(g: GameCtx) {
         touch,
         &xy,
         &ev,
-    ) {
+    );
+    if !pulses.is_empty() {
         let mut slot = HAPTIC_OUT.lock().unwrap_or_else(|e| e.into_inner());
-        *slot = Some(match *slot {
-            Some(o) => (o.0.max(p.0), o.1.max(p.1), o.2.max(p.2)),
-            None => p,
-        });
+        if slot.len() < 32 {
+            slot.extend(pulses);
+        }
     }
+    send_mouse_buttons(ev.target.mbuttons);
     let (dx, dy) = mouse_delta(&mut MOUSE.lock().unwrap_or_else(|e| e.into_inner()), cfg.mouse, ev.mouse_pads, touch, &xy);
     if (dx != 0 || dy != 0) && game_in_front() {
         send_mouse_move(dx, dy);
     }
 }
+
+static MOUSE_BTNS: AtomicU32 = AtomicU32::new(0);
+
+/// Presses / releases the real mouse buttons so they match `want`
+/// (bit 0 left, 1 right, 2 middle). Buttons are let go whenever the game window
+/// is not in front, so nothing stays stuck down.
+fn send_mouse_buttons(want: u8) {
+    let want = if want != 0 && game_in_front() { u32::from(want) } else { 0 };
+    let had = MOUSE_BTNS.swap(want, Ordering::AcqRel);
+    for bit in 0..3u32 {
+        let (was, is) = (had & (1 << bit) != 0, want & (1 << bit) != 0);
+        if was != is {
+            send_mouse_button(bit as u8, is);
+        }
+    }
+}
+
+#[cfg(windows)]
+fn send_mouse_button(which: u8, down: bool) {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+        INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP,
+        MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEINPUT, SendInput,
+    };
+    let flags = match (which, down) {
+        (0, true) => MOUSEEVENTF_LEFTDOWN,
+        (0, false) => MOUSEEVENTF_LEFTUP,
+        (1, true) => MOUSEEVENTF_RIGHTDOWN,
+        (1, false) => MOUSEEVENTF_RIGHTUP,
+        (_, true) => MOUSEEVENTF_MIDDLEDOWN,
+        (_, false) => MOUSEEVENTF_MIDDLEUP,
+    };
+    let input = INPUT {
+        r#type: INPUT_MOUSE,
+        Anonymous: INPUT_0 { mi: MOUSEINPUT { dx: 0, dy: 0, mouseData: 0, dwFlags: flags, time: 0, dwExtraInfo: 0 } },
+    };
+    unsafe {
+        SendInput(1, &input, std::mem::size_of::<INPUT>() as i32);
+    }
+}
+
+#[cfg(not(windows))]
+fn send_mouse_button(_which: u8, _down: bool) {}
 
 #[cfg(windows)]
 fn game_in_front() -> bool {
@@ -1021,6 +1097,11 @@ fn game_in_front() -> bool {
 
 #[cfg(not(windows))]
 fn send_mouse_move(_dx: i32, _dy: i32) {}
+
+/// `haptic_mode`: 0 trackpad (rumble if unavailable), 1 rumble, 2 both.
+pub fn haptic_mode() -> u8 {
+    CONFIG.read().unwrap_or_else(|e| e.into_inner()).haptic_mode
+}
 
 /// `(radio_hud, probe_hud)` from the loaded ini.
 pub fn hud_settings() -> (Option<u32>, bool) {
@@ -1327,41 +1408,55 @@ nope.btn1 = A
     #[test]
     fn haptics_fire_on_assigned_clicks_and_on_slide_steps() {
         let (cfg, warns) = parse(
-            "any.btn20 = NONE\nfoot.btn21 = A\ndriving.btn21 = tap:B\nany.touch1 = MOUSE\nhaptic_slide_step = 0.1\nhaptic_buttons = btn20, btn21\n",
+            "any.btn20 = NONE\nfoot.btn21 = A\ndriving.btn21 = tap:B\nany.touch1 = MOUSE\nhaptic_slide_step = 0.1\nhaptic_buttons = btn20, btn21\nhaptic_mode = both\n",
         );
         assert!(warns.is_empty(), "{warns:?}");
+        assert_eq!(cfg.haptic_mode, 2);
         let mut st = HapticState::new();
         let xy = [(0.5, 0.5); 8];
-        let ev = |ctx, b, t| evaluate_xy(&cfg, ctx, b, t, &xy);
         let step = |st: &mut HapticState, ctx, b, t, xy: &[(f32, f32); 8]| {
             let e = evaluate_xy(&cfg, ctx, b, t, xy);
             haptic_update(st, &cfg, ctx, b, t, xy, &e)
         };
-        let _ = ev;
         // btn20 is only hidden (NONE): no action, no click feedback
-        assert_eq!(step(&mut st, Ctx::Foot, 1 << 20, 0, &xy), None);
-        assert_eq!(step(&mut st, Ctx::Foot, 0, 0, &xy), None);
-        // btn21 has an action on foot: pulse once, not again while held
-        assert!(step(&mut st, Ctx::Foot, 1 << 21, 0, &xy).is_some());
-        assert_eq!(step(&mut st, Ctx::Foot, 1 << 21, 0, &xy), None);
+        assert!(step(&mut st, Ctx::Foot, 1 << 20, 0, &xy).is_empty());
+        assert!(step(&mut st, Ctx::Foot, 0, 0, &xy).is_empty());
+        // btn21 has an action on foot: one click pulse on the right pad, not again while held
+        let p = step(&mut st, Ctx::Foot, 1 << 21, 0, &xy);
+        assert_eq!(p.len(), 1);
+        assert!(p[0].click && p[0].side == 1);
+        assert!(step(&mut st, Ctx::Foot, 1 << 21, 0, &xy).is_empty());
         // menu context has no rule for btn21: no pulse
         step(&mut st, Ctx::Menu, 0, 0, &xy);
-        assert_eq!(step(&mut st, Ctx::Menu, 1 << 21, 0, &xy), None);
+        assert!(step(&mut st, Ctx::Menu, 1 << 21, 0, &xy).is_empty());
         // sliding on the MOUSE pad: first contact silent, then a tick per 0.1 of travel
-        let mut p = xy;
-        assert_eq!(step(&mut st, Ctx::Foot, 0, 2, &p), None);
+        let mut pos = xy;
+        assert!(step(&mut st, Ctx::Foot, 0, 2, &pos).is_empty());
         let mut ticks = 0;
         for i in 1..=10 {
-            p[1] = (0.5 + 0.05 * i as f32, 0.5);
-            if step(&mut st, Ctx::Foot, 0, 2, &p).is_some() {
-                ticks += 1;
-            }
+            pos[1] = (0.5 + 0.05 * i as f32, 0.5);
+            let p = step(&mut st, Ctx::Foot, 0, 2, &pos);
+            ticks += p.len();
+            assert!(p.iter().all(|t| !t.click && t.side == 1));
         }
         assert_eq!(ticks, 5, "0.5 of travel at step 0.1");
         // off switches
         let (off, _) = parse("haptic_click = 0\nhaptic_slide = 0\nfoot.btn21 = A\nany.touch1 = MOUSE\n");
         let mut st = HapticState::new();
         let e = evaluate_xy(&off, Ctx::Foot, 1 << 21, 2, &xy);
-        assert_eq!(haptic_update(&mut st, &off, Ctx::Foot, 1 << 21, 2, &xy, &e), None);
+        assert!(haptic_update(&mut st, &off, Ctx::Foot, 1 << 21, 2, &xy, &e).is_empty());
+    }
+
+    #[test]
+    fn mouse_button_targets_parse_and_follow_the_source() {
+        let (cfg, warns) = parse("any.btn21 = NONE+LMB\nfoot.btn20 = rmb+mouse3\nany.touch0 = LMB\n");
+        assert!(warns.is_empty(), "{warns:?}");
+        let held = evaluate(&cfg, Ctx::Foot, 1 << 21, 0);
+        assert_eq!(held.target.mbuttons, 1);
+        assert_eq!(held.suppress_sdl, 1 << 21);
+        assert_eq!(evaluate(&cfg, Ctx::Foot, 1 << 20, 0).target.mbuttons, 6);
+        assert_eq!(evaluate(&cfg, Ctx::Driving, 1 << 20, 0).target.mbuttons, 0);
+        assert_eq!(evaluate(&cfg, Ctx::Foot, 0, 1).target.mbuttons, 1);
+        assert_eq!(evaluate(&cfg, Ctx::Foot, 0, 0).target.mbuttons, 0);
     }
 }
