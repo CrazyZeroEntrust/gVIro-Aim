@@ -113,6 +113,10 @@ struct Rule {
     suppress: bool,
     /// `tap:` prefix: press for `tap_ms` on each new press instead of while held.
     tap: bool,
+    /// `toggle:` prefix: each press flips the target on / off (held until flipped back).
+    toggle: bool,
+    /// `toggle(btnN):` extra source that always switches the toggle off.
+    off: Option<Source>,
 }
 
 /// What the rules do right now.
@@ -310,10 +314,39 @@ pub fn parse(text: &str) -> (RemapConfig, Vec<String>) {
                 continue;
             }
         };
-        let (tap, val) = match val.to_ascii_lowercase().strip_prefix("tap:") {
-            Some(_) => (true, val[4..].trim()),
-            None => (false, val),
-        };
+        let lower = val.to_ascii_lowercase();
+        let (mut tap, mut toggle, mut off, mut val) = (false, false, None, val);
+        if lower.starts_with("tap:") {
+            tap = true;
+            val = val[4..].trim();
+        } else if lower.starts_with("toggle") {
+            let after = &lower[6..];
+            let (src, skip) = if let Some(inner) = after.strip_prefix('(') {
+                match inner.split_once("):") {
+                    Some((src, _)) => (Some(src.trim().to_string()), 6 + 1 + src.len() + 2),
+                    None => (None, 0),
+                }
+            } else if after.starts_with(':') {
+                (Some(String::new()), 7)
+            } else {
+                (None, 0)
+            };
+            let Some(src) = src else {
+                warnings.push(format!("line {}: toggle needs the form toggle:TARGET or toggle(btnN):TARGET", n + 1));
+                continue;
+            };
+            if !src.is_empty() {
+                match parse_source(&src) {
+                    Some(o) => off = Some(o),
+                    None => {
+                        warnings.push(format!("line {}: bad toggle-off source '{src}'", n + 1));
+                        continue;
+                    }
+                }
+            }
+            toggle = true;
+            val = val[skip..].trim();
+        }
         let (Some(source), Some((target, suppress))) = (parse_source(src), parse_target(val)) else {
             warnings.push(format!("line {}: bad source '{src}' or target '{val}'", n + 1));
             continue;
@@ -330,11 +363,11 @@ pub fn parse(text: &str) -> (RemapConfig, Vec<String>) {
             warnings.push(format!("line {}: NONE only works on btnN sources", n + 1));
             continue;
         }
-        if tap && (target.lstick || target.rstick || target.mouse || cfg.rules.len() >= 64) {
-            warnings.push(format!("line {}: tap: works on buttons and triggers only (and the first 64 rules)", n + 1));
+        if (tap || toggle) && (target.lstick || target.rstick || target.mouse || cfg.rules.len() >= 64) {
+            warnings.push(format!("line {}: tap: / toggle: work on buttons and triggers only (and the first 64 rules)", n + 1));
             continue;
         }
-        cfg.rules.push(Rule { ctx, shifted, source, target, suppress, tap });
+        cfg.rules.push(Rule { ctx, shifted, source, target, suppress, tap, toggle, off });
     }
     (cfg, warnings)
 }
@@ -387,7 +420,7 @@ pub fn evaluate_xy(
         if rule.suppress && let Source::Btn(n) = rule.source {
             out.suppress_sdl |= 1u32 << n;
         }
-        let on = if rule.tap { idx < 64 && taps & (1u64 << idx) != 0 } else { pressed(rule.source, sdl_buttons, sdl_touch) };
+        let on = if rule.tap || rule.toggle { idx < 64 && taps & (1u64 << idx) != 0 } else { pressed(rule.source, sdl_buttons, sdl_touch) };
         if on {
             out.target.buttons |= rule.target.buttons;
             out.target.lt |= rule.target.lt;
@@ -425,7 +458,7 @@ pub fn load(path: &Path) {
     }
     tracing::info!(rules = cfg.len(), path = %path.display(), "GyroAim loaded remap rules");
     *CONFIG.write().unwrap_or_else(|e| e.into_inner()) = cfg;
-    *TAPS.lock().unwrap_or_else(|e| e.into_inner()) = TapState { was: 0, until: [None; 64] };
+    *TAPS.lock().unwrap_or_else(|e| e.into_inner()) = TapState::new();
     TAP_ACTIVE.store(0, Ordering::Release);
     *LOADED_MTIME.write().unwrap_or_else(|e| e.into_inner()) = mtime;
 }
@@ -538,10 +571,20 @@ static TAP_ACTIVE: AtomicU64 = AtomicU64::new(0);
 struct TapState {
     /// Was the rule's source down (and the rule applicable) last tick?
     was: u64,
+    /// Was a toggle rule's off-button down last tick?
+    off_was: u64,
+    /// Toggle rules currently switched on.
+    latched: u64,
     until: [Option<Instant>; 64],
 }
 
-static TAPS: LazyLock<Mutex<TapState>> = LazyLock::new(|| Mutex::new(TapState { was: 0, until: [None; 64] }));
+impl TapState {
+    const fn new() -> Self {
+        Self { was: 0, off_was: 0, latched: 0, until: [None; 64] }
+    }
+}
+
+static TAPS: Mutex<TapState> = Mutex::new(TapState::new());
 
 /// Pure core of `tap:` rules: starts a pulse on each new press, ends it after
 /// `tap_ms`. Returns the bitset of rules whose pulse is active at `now`.
@@ -557,14 +600,41 @@ fn tap_update(
     let dur = Duration::from_millis(u64::from(if cfg.tap_ms == 0 { 60 } else { cfg.tap_ms }));
     let mut active = 0u64;
     let mut now_down = 0u64;
+    let mut off_down = 0u64;
     for (i, r) in cfg.rules.iter().enumerate().take(64) {
-        if !r.tap {
+        if !r.tap && !r.toggle {
             continue;
         }
         let ctx_ok = match r.ctx {
             CtxMatch::Any => true,
             CtxMatch::Only(c) => c == ctx,
         };
+        let bit = 1u64 << i;
+        if r.toggle {
+            // Leaving the rule's context or shift layer (e.g. getting out of the car) drops the hold.
+            if !ctx_ok || r.shifted != shift_held {
+                st.latched &= !bit;
+            } else {
+                let src_down = pressed(r.source, buttons, touch);
+                let off_is_down = r.off.is_some_and(|o| pressed(o, buttons, touch));
+                if src_down {
+                    now_down |= bit;
+                    if st.was & bit == 0 {
+                        st.latched ^= bit;
+                    }
+                }
+                if off_is_down {
+                    off_down |= bit;
+                    if st.off_was & bit == 0 {
+                        st.latched &= !bit;
+                    }
+                }
+            }
+            if st.latched & bit != 0 {
+                active |= bit;
+            }
+            continue;
+        }
         if ctx_ok && r.shifted == shift_held && pressed(r.source, buttons, touch) {
             now_down |= 1u64 << i;
             if st.was & (1u64 << i) == 0 {
@@ -578,6 +648,7 @@ fn tap_update(
         }
     }
     st.was = now_down;
+    st.off_was = off_down;
     active
 }
 
@@ -699,6 +770,7 @@ pub fn describe_bits(bits: u32) -> String {
 
 #[cfg(test)]
 mod tests {
+    static TAP_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
     use super::*;
 
     fn g(driving: bool, blocked: bool, radio: bool, wheel: bool) -> GameCtx {
@@ -873,9 +945,10 @@ nope.btn1 = A
 
     #[test]
     fn tap_pulses_once_per_press_and_hold_stays_held() {
+        let _g = TAP_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let (cfg, warns) = parse("tap_ms = 50\nany.btn16 = tap:A\nany.btn17 = B\nany.touch1 = tap:MOUSE\n");
         assert_eq!(warns.len(), 1, "{warns:?}"); // tap:MOUSE rejected
-        let mut st = TapState { was: 0, until: [None; 64] };
+        let mut st = TapState::new();
         let t0 = Instant::now();
         let at = |ms| t0 + Duration::from_millis(ms);
         let grip = 1u32 << 16;
@@ -888,6 +961,36 @@ nope.btn1 = A
         TAP_ACTIVE.store(1, Ordering::Release);
         assert_eq!(evaluate(&cfg, Ctx::Foot, 0, 0).target.buttons, XI_A); // pulse outputs A even after release
         assert_eq!(evaluate(&cfg, Ctx::Foot, 1 << 17, 0).target.buttons, XI_A | XI_B); // hold rule follows the real button
+        TAP_ACTIVE.store(0, Ordering::Release);
+    }
+
+    #[test]
+    fn toggle_latches_until_pressed_again_or_off_button_or_context_change() {
+        let _g = TAP_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (cfg, warns) = parse(
+            "foot.btn16 = toggle:A\nany.btn17 = toggle(btn19):B\nany.btn18 = toggle(bogus):X\nany.touch1 = toggle:RSTICK\n",
+        );
+        assert_eq!(warns.len(), 2, "{warns:?}");
+        let mut st = TapState::new();
+        let t = Instant::now();
+        let (g16, g17, g19) = (1u32 << 16, 1u32 << 17, 1u32 << 19);
+        let run = |st: &mut TapState, ctx, b| tap_update(st, &cfg, ctx, b, 0, t);
+        assert_eq!(run(&mut st, Ctx::Foot, 0), 0);
+        assert_eq!(run(&mut st, Ctx::Foot, g16), 1); // press: on
+        assert_eq!(run(&mut st, Ctx::Foot, g16), 1); // still held: no flip
+        assert_eq!(run(&mut st, Ctx::Foot, 0), 1); // released: stays on
+        assert_eq!(run(&mut st, Ctx::Foot, g16), 0); // press again: off
+        assert_eq!(run(&mut st, Ctx::Foot, 0), 0);
+        assert_eq!(run(&mut st, Ctx::Foot, g16), 1);
+        assert_eq!(run(&mut st, Ctx::Driving, 0), 0); // left the context: dropped
+        assert_eq!(run(&mut st, Ctx::Foot, 0), 0);
+        assert_eq!(run(&mut st, Ctx::Foot, g17), 2); // second rule on
+        assert_eq!(run(&mut st, Ctx::Foot, 0), 2);
+        assert_eq!(run(&mut st, Ctx::Foot, g19), 0); // its off button
+        assert_eq!(run(&mut st, Ctx::Foot, 0), 0);
+        assert_eq!(run(&mut st, Ctx::Foot, g17), 2);
+        TAP_ACTIVE.store(2, Ordering::Release);
+        assert_eq!(evaluate(&cfg, Ctx::Foot, 0, 0).target.buttons, XI_B); // stays pressed after release
         TAP_ACTIVE.store(0, Ordering::Release);
     }
 }

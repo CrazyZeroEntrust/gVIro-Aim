@@ -59,3 +59,9 @@
 # tap_ms = 60
 # foot.btn16 = tap:Y
 # driving.btn17 = tap:LB+RB
+
+# Toggle (latch): one push holds the target down, the next push releases it.
+# Add (btnN) to name an extra button that always releases it. Leaving the rule's
+# context (e.g. getting out of the car) releases it too.
+# driving.btn16 = toggle:RT            # btn16 on / off
+# driving.btn17 = toggle(btn19):LB     # btn17 holds LB, btn19 (or btn17 again) releases
