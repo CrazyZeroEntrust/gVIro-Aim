@@ -74,3 +74,9 @@
 # move between them (e.g. open the radio wheel while driving).
 # driving+radio.btn16 = toggle:RT
 # foot+driving.btn17 = LB
+
+# Trackpad jitter filter (applies to MOUSE, LSTICK and RSTICK).
+# Deadzone: ignore finger movement smaller than this fraction of the pad.
+# Smoothing: average positions over this many milliseconds. 0 and 0 = off.
+# trackpad_deadzone = 0.003
+# trackpad_smoothing_ms = 15

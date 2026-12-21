@@ -64,7 +64,62 @@ static TOUCH_XY: LazyLock<Mutex<[(f32, f32); MAX_TOUCHPADS as usize]>> =
 pub fn publish_sdl(buttons: u32, touch: u32, xy: [(f32, f32); MAX_TOUCHPADS as usize]) {
     SDL_BUTTONS.store(buttons, Ordering::Release);
     SDL_TOUCH.store(touch, Ordering::Release);
-    *TOUCH_XY.lock().unwrap_or_else(|e| e.into_inner()) = xy;
+    let (smooth_ms, dead) = {
+        let cfg = CONFIG.read().unwrap_or_else(|e| e.into_inner());
+        (cfg.smooth_ms, cfg.deadzone)
+    };
+    let filtered = filter_touch(&mut FILTER.lock().unwrap_or_else(|e| e.into_inner()), smooth_ms, dead, touch, xy, Instant::now());
+    *TOUCH_XY.lock().unwrap_or_else(|e| e.into_inner()) = filtered;
+}
+
+struct FilterState {
+    pos: [Option<(f32, f32)>; MAX_TOUCHPADS as usize],
+    last: Option<Instant>,
+}
+
+static FILTER: Mutex<FilterState> = Mutex::new(FilterState { pos: [None; MAX_TOUCHPADS as usize], last: None });
+
+/// Removes jitter from the raw finger positions: a deadzone swallows
+/// movements smaller than `dead` (fraction of the pad), then an exponential
+/// smoother with time constant `smooth_ms` evens out what is left. The
+/// position snaps to the finger on first contact, so there is no lag when you
+/// touch down. Untouched pads pass through unchanged.
+fn filter_touch(
+    st: &mut FilterState,
+    smooth_ms: f32,
+    dead: f32,
+    touch: u32,
+    raw: [(f32, f32); MAX_TOUCHPADS as usize],
+    now: Instant,
+) -> [(f32, f32); MAX_TOUCHPADS as usize] {
+    let dt = st.last.map_or(0.004, |l| now.saturating_duration_since(l).as_secs_f32()).clamp(0.0005, 0.05);
+    st.last = Some(now);
+    let alpha = if smooth_ms <= 0.0 { 1.0 } else { 1.0 - (-dt * 1000.0 / smooth_ms).exp() };
+    let mut out = raw;
+    for n in 0..MAX_TOUCHPADS as usize {
+        if touch & (1 << n) == 0 {
+            st.pos[n] = None;
+            continue;
+        }
+        let Some(p) = st.pos[n] else {
+            st.pos[n] = Some(raw[n]);
+            continue;
+        };
+        let (dx, dy) = (raw[n].0 - p.0, raw[n].1 - p.1);
+        let len = dx.hypot(dy);
+        let (tx, ty) = if dead <= 0.0 {
+            raw[n]
+        } else if len <= dead || len == 0.0 {
+            p
+        } else {
+            let k = (len - dead) / len;
+            (p.0 + dx * k, p.1 + dy * k)
+        };
+        let np = if alpha >= 1.0 { (tx, ty) } else { (p.0 + (tx - p.0) * alpha, p.1 + (ty - p.1) * alpha) };
+        st.pos[n] = Some(np);
+        out[n] = np;
+    }
+    out
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -198,6 +253,9 @@ pub struct RemapConfig {
     probe_hud: bool,
     mouse: MouseCfg,
     tap_ms: u32,
+    /// Jitter filter for trackpad positions (see `filter_touch`).
+    smooth_ms: f32,
+    deadzone: f32,
     shift: Option<Source>,
     rules: Vec<Rule>,
 }
@@ -269,7 +327,7 @@ fn parse_target(raw: &str) -> Option<(Target, bool)> {
 
 /// Parses `GyroRemap.ini`. Returns the config and one warning per bad line.
 pub fn parse(text: &str) -> (RemapConfig, Vec<String>) {
-    let mut cfg = RemapConfig::default();
+    let mut cfg = RemapConfig { smooth_ms: 15.0, deadzone: 0.003, ..RemapConfig::default() };
     let mut warnings = Vec::new();
     for (n, line) in text.lines().enumerate() {
         let line = line.split(['#', ';']).next().unwrap_or("").trim();
@@ -305,6 +363,20 @@ pub fn parse(text: &str) -> (RemapConfig, Vec<String>) {
                     }
                 }
                 None => warnings.push(format!("line {}: {key} must be a number from 0.01 to 50", n + 1)),
+            }
+            continue;
+        }
+        if key == "trackpad_smoothing_ms" {
+            match val.parse::<f32>().ok().filter(|v| (0.0..=200.0).contains(v)) {
+                Some(v) => cfg.smooth_ms = v,
+                None => warnings.push(format!("line {}: trackpad_smoothing_ms must be 0 to 200", n + 1)),
+            }
+            continue;
+        }
+        if key == "trackpad_deadzone" {
+            match val.parse::<f32>().ok().filter(|v| (0.0..=0.1).contains(v)) {
+                Some(v) => cfg.deadzone = v,
+                None => warnings.push(format!("line {}: trackpad_deadzone must be 0 to 0.1", n + 1)),
             }
             continue;
         }
@@ -495,6 +567,7 @@ pub fn load(path: &Path) {
     tracing::info!(rules = cfg.len(), path = %path.display(), "GyroAim loaded remap rules");
     *CONFIG.write().unwrap_or_else(|e| e.into_inner()) = cfg;
     *TAPS.lock().unwrap_or_else(|e| e.into_inner()) = TapState::new();
+    FILTER.lock().unwrap_or_else(|e| e.into_inner()).pos = [None; MAX_TOUCHPADS as usize];
     TAP_ACTIVE.store(0, Ordering::Release);
     *LOADED_MTIME.write().unwrap_or_else(|e| e.into_inner()) = mtime;
 }
@@ -1057,5 +1130,38 @@ nope.btn1 = A
         assert_eq!(evaluate(&parse("driving+radio.btn1 = X\n").0, Ctx::Radio, 1 << 1, 0).target.buttons, XI_X);
         assert_eq!(evaluate(&parse("driving+radio.btn1 = X\n").0, Ctx::Foot, 1 << 1, 0).target.buttons, 0);
         assert_eq!(run(&mut st, Ctx::Foot, g16), 0); // outside both contexts: nothing
+    }
+
+    #[test]
+    fn jitter_filter_swallows_noise_but_follows_real_movement() {
+        let mut st = FilterState { pos: [None; 8], last: None };
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        let mut raw = [(0.5, 0.5); 8];
+        let f = |st: &mut FilterState, raw, ms| filter_touch(st, 15.0, 0.003, 1 << 1, raw, at(ms))[1];
+        assert_eq!(f(&mut st, raw, 0), (0.5, 0.5)); // snaps on touch down
+        // +-0.002 noise around the same spot barely moves it
+        for (i, j) in [0.002f32, -0.002, 0.0015, -0.0025, 0.002].iter().enumerate() {
+            raw[1] = (0.5 + j, 0.5 - j);
+            let p = f(&mut st, raw, 4 * (i as u64 + 1));
+            assert!((p.0 - 0.5).abs() < 5e-4 && (p.1 - 0.5).abs() < 5e-4, "{p:?}");
+        }
+        // a real swipe to 0.8 is followed (within ~0.003 + smoothing lag), without overshooting
+        raw[1] = (0.8, 0.5);
+        let mut p = (0.5, 0.5);
+        for i in 0..40 {
+            p = f(&mut st, raw, 100 + 4 * i);
+            assert!(p.0 <= 0.8 + 1e-6);
+        }
+        assert!((p.0 - 0.797).abs() < 0.004, "{p:?}");
+        // lifting resets, untouched pads pass through
+        let out = filter_touch(&mut st, 15.0, 0.003, 0, raw, at(400));
+        assert_eq!(out[1], raw[1]);
+        assert_eq!(st.pos[1], None);
+        // smoothing 0 and deadzone 0 = raw
+        let mut st2 = FilterState { pos: [None; 8], last: None };
+        filter_touch(&mut st2, 0.0, 0.0, 2, raw, at(0));
+        raw[1] = (0.123, 0.9);
+        assert_eq!(filter_touch(&mut st2, 0.0, 0.0, 2, raw, at(4))[1], (0.123, 0.9));
     }
 }
