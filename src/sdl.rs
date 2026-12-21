@@ -120,6 +120,7 @@ struct SdlApi {
     num_touchpads: Option<unsafe extern "C" fn(*mut c_void) -> i32>,
     num_fingers: Option<unsafe extern "C" fn(*mut c_void, i32) -> i32>,
     get_finger: Option<unsafe extern "C" fn(*mut c_void, i32, i32, *mut bool, *mut f32, *mut f32, *mut f32) -> bool>,
+    rumble: Option<unsafe extern "C" fn(*mut c_void, u16, u16, u32) -> bool>,
 }
 
 struct SdlPad {
@@ -221,6 +222,14 @@ pub fn start() {
                 }
                 remap::publish_sdl(all_buttons, all_touch, all_xy);
                 remap::mouse_step(crate::gyro::game_ctx());
+                if let Some((low, high, ms)) = remap::take_haptic()
+                    && let Some(rumble) = api.rumble
+                {
+                    // Short pulses on pads with touchpads (the Steam Controller's trackpad "haptics").
+                    for pad in pads.iter().filter(|p| p.touchpads > 0) {
+                        unsafe { rumble(pad.handle, low, high, ms) };
+                    }
+                }
                 std::thread::sleep(Duration::from_millis(4));
             }
         });
@@ -368,6 +377,8 @@ fn load_existing_sdl() -> Option<SdlApi> {
                 .map(|f| std::mem::transmute::<_, unsafe extern "C" fn(*mut c_void) -> i32>(f)),
             num_fingers: GetProcAddress(module, c"SDL_GetNumGamepadTouchpadFingers".as_ptr().cast())
                 .map(|f| std::mem::transmute::<_, unsafe extern "C" fn(*mut c_void, i32) -> i32>(f)),
+            rumble: GetProcAddress(module, c"SDL_RumbleGamepad".as_ptr().cast())
+                .map(|f| std::mem::transmute::<_, unsafe extern "C" fn(*mut c_void, u16, u16, u32) -> bool>(f)),
             get_finger: GetProcAddress(module, c"SDL_GetGamepadTouchpadFinger".as_ptr().cast()).map(|f| {
                 std::mem::transmute::<
                     _,

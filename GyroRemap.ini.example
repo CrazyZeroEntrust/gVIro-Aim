@@ -80,3 +80,15 @@
 # Smoothing: average positions over this many milliseconds. 0 and 0 = off.
 # trackpad_deadzone = 0.003
 # trackpad_smoothing_ms = 15
+
+# Trackpad haptics (a short rumble pulse through SDL's rumble).
+# haptic_click: strength 0..1 (0 = off) when a click source has an action in the
+#   current context; clicks with no action (or only NONE) stay silent.
+# haptic_buttons: which buttons count as clicks (default the trackpad clicks).
+# haptic_slide: strength of the light tick while sliding a finger on a pad that
+#   drives MOUSE / LSTICK / RSTICK; haptic_slide_step: travel per tick (pad fraction).
+# haptic_click = 0.6
+# haptic_click_ms = 40
+# haptic_buttons = btn20, btn21
+# haptic_slide = 0.15
+# haptic_slide_step = 0.05
