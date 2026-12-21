@@ -107,3 +107,12 @@
 # mouse_scale.foot+driving+wheel = 1.0
 # Combine any contexts with + in rules too:
 # foot+driving+wheel.btn16 = A
+
+# Keyboard keys. Sent as real keyboard scancodes while the game window is in front.
+# WASD / ARROWS (trackpad sources only): finger position on the pad presses
+# W/A/S/D (or the arrow keys); wasd_deadzone is how far from centre it takes.
+# Other keys: KEY_<name>, e.g. KEY_SPACE, KEY_SHIFT, KEY_CTRL, KEY_E, KEY_F5, KEY_UP.
+# wasd_deadzone = 0.35
+# foot.touch0 = WASD
+# any.btn18 = KEY_SPACE
+# any.btn19 = KEY_SHIFT+KEY_W

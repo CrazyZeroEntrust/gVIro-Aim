@@ -172,6 +172,36 @@ pub struct Target {
     pub mouse: bool,
     /// Real mouse buttons: bit 0 left, 1 right, 2 middle (`LMB` / `RMB` / `MMB`).
     pub mbuttons: u8,
+    /// Keyboard keys held (bit = index into `KEYS`).
+    pub keys: u128,
+    /// Touchpad finger position drives W/A/S/D (or the arrow keys): see `KEYS`.
+    pub wasd: bool,
+    pub arrows: bool,
+}
+
+/// Keyboard keys a rule can press: `(ini name, scancode, extended)`. Keys are sent
+/// as hardware scancodes (like a real keyboard), so games that read raw input see them.
+const KEYS: &[(&str, u16, bool)] = &[
+    ("A", 30, false), ("B", 48, false), ("C", 46, false), ("D", 32, false), ("E", 18, false), ("F", 33, false),
+    ("G", 34, false), ("H", 35, false), ("I", 23, false), ("J", 36, false), ("K", 37, false), ("L", 38, false),
+    ("M", 50, false), ("N", 49, false), ("O", 24, false), ("P", 25, false), ("Q", 16, false), ("R", 19, false),
+    ("S", 31, false), ("T", 20, false), ("U", 22, false), ("V", 47, false), ("W", 17, false), ("X", 45, false),
+    ("Y", 21, false), ("Z", 44, false),
+    ("1", 2, false), ("2", 3, false), ("3", 4, false), ("4", 5, false), ("5", 6, false), ("6", 7, false),
+    ("7", 8, false), ("8", 9, false), ("9", 10, false), ("0", 11, false),
+    ("SPACE", 57, false), ("SHIFT", 42, false), ("CTRL", 29, false), ("ALT", 56, false), ("TAB", 15, false),
+    ("ESC", 1, false), ("ENTER", 28, false),
+    ("F1", 59, false), ("F2", 60, false), ("F3", 61, false), ("F4", 62, false), ("F5", 63, false), ("F6", 64, false),
+    ("F7", 65, false), ("F8", 66, false), ("F9", 67, false), ("F10", 68, false), ("F11", 87, false), ("F12", 88, false),
+    ("UP", 72, true), ("LEFT", 75, true), ("RIGHT", 77, true), ("DOWN", 80, true),
+];
+
+fn key_index(name: &str) -> Option<usize> {
+    KEYS.iter().position(|(n, _, _)| *n == name)
+}
+
+fn key_bit(name: &str) -> u128 {
+    key_index(name).map_or(0, |i| 1u128 << i)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -269,6 +299,8 @@ pub struct RemapConfig {
     haptic_step: f32,
     /// 0 = trackpad actuators (falls back to rumble), 1 = rumble only, 2 = both.
     haptic_mode: u8,
+    /// How far from the pad centre (0..1) a finger must be to press W/A/S/D.
+    wasd_deadzone: f32,
     /// Bit n = SDL button n gives click feedback when it has an action.
     haptic_buttons: u32,
     shift: Option<Source>,
@@ -347,6 +379,9 @@ fn parse_target(raw: &str) -> Option<(Target, bool)> {
             "B" => t.buttons |= XI_B,
             "X" => t.buttons |= XI_X,
             "Y" => t.buttons |= XI_Y,
+            "WASD" => t.wasd = true,
+            "ARROWS" => t.arrows = true,
+            k if k.starts_with("KEY_") && key_index(&k[4..]).is_some() => t.keys |= key_bit(&k[4..]),
             "LSTICK" => t.lstick = true,
             "RSTICK" => t.rstick = true,
             "MOUSE" => t.mouse = true,
@@ -371,6 +406,7 @@ pub fn parse(text: &str) -> (RemapConfig, Vec<String>) {
         haptic_slide: 0.15,
         haptic_step: 0.05,
         haptic_mode: 0,
+        wasd_deadzone: 0.35,
         haptic_buttons: (1 << 20) | (1 << 21),
         ..RemapConfig::default()
     };
@@ -431,6 +467,13 @@ pub fn parse(text: &str) -> (RemapConfig, Vec<String>) {
                 Some(v) if key == "haptic_click" => cfg.haptic_click = v,
                 Some(v) => cfg.haptic_slide = v,
                 None => warnings.push(format!("line {}: {key} must be 0 (off) to 1", n + 1)),
+            }
+            continue;
+        }
+        if key == "wasd_deadzone" {
+            match val.parse::<f32>().ok().filter(|v| (0.05..=0.95).contains(v)) {
+                Some(v) => cfg.wasd_deadzone = v,
+                None => warnings.push(format!("line {}: wasd_deadzone must be 0.05 to 0.95", n + 1)),
             }
             continue;
         }
@@ -551,6 +594,10 @@ pub fn parse(text: &str) -> (RemapConfig, Vec<String>) {
             warnings.push(format!("line {}: bad source '{src}' or target '{val}'", n + 1));
             continue;
         };
+        if (target.wasd || target.arrows) && !matches!(source, Source::Touch(_)) {
+            warnings.push(format!("line {}: WASD / ARROWS need a touchN source", n + 1));
+            continue;
+        }
         if (target.lstick || target.rstick) && !matches!(source, Source::Touch(_)) {
             warnings.push(format!("line {}: LSTICK / RSTICK need a touchN source", n + 1));
             continue;
@@ -563,7 +610,7 @@ pub fn parse(text: &str) -> (RemapConfig, Vec<String>) {
             warnings.push(format!("line {}: NONE only works on btnN sources", n + 1));
             continue;
         }
-        if (tap || toggle) && (target.lstick || target.rstick || target.mouse || cfg.rules.len() >= 64) {
+        if (tap || toggle) && (target.lstick || target.rstick || target.mouse || target.wasd || target.arrows || cfg.rules.len() >= 64) {
             warnings.push(format!("line {}: tap: / toggle: work on buttons and triggers only (and the first 64 rules)", n + 1));
             continue;
         }
@@ -626,14 +673,31 @@ pub fn evaluate_xy(
             out.target.rstick |= rule.target.rstick;
             out.target.mouse |= rule.target.mouse;
             out.target.mbuttons |= rule.target.mbuttons;
+            out.target.keys |= rule.target.keys;
             if let Source::Touch(n) = rule.source {
                 if rule.target.mouse {
                     out.mouse_pads |= 1u32 << n;
                 }
-                if rule.target.lstick || rule.target.rstick {
+                if rule.target.lstick || rule.target.rstick || rule.target.wasd || rule.target.arrows {
                     out.stick_pads |= 1u32 << n;
                 }
                 let stick = pad_to_stick(xy[usize::from(n)]);
+                if rule.target.wasd || rule.target.arrows {
+                    let dz = cfg.wasd_deadzone;
+                    let (up, down, left, right) = if rule.target.wasd { ("W", "S", "A", "D") } else { ("UP", "DOWN", "LEFT", "RIGHT") };
+                    if stick.1 < -dz {
+                        out.target.keys |= key_bit(up);
+                    }
+                    if stick.1 > dz {
+                        out.target.keys |= key_bit(down);
+                    }
+                    if stick.0 < -dz {
+                        out.target.keys |= key_bit(left);
+                    }
+                    if stick.0 > dz {
+                        out.target.keys |= key_bit(right);
+                    }
+                }
                 if rule.target.lstick {
                     out.left = Some(stick);
                 }
@@ -997,6 +1061,7 @@ pub fn mouse_step(g: GameCtx) {
     let cfg = CONFIG.read().unwrap_or_else(|e| e.into_inner());
     if cfg.is_empty() {
         send_mouse_buttons(0);
+        send_keys(0);
         return;
     }
     let touch = SDL_TOUCH.load(Ordering::Acquire);
@@ -1029,6 +1094,7 @@ pub fn mouse_step(g: GameCtx) {
         }
     }
     send_mouse_buttons(ev.target.mbuttons);
+    send_keys(ev.target.keys);
     let mut mcfg = cfg.mouse;
     if let Some((_, k)) = cfg.mouse_scales.iter().rev().find(|(c, _)| c.matches(context(g))) {
         mcfg.sens_x *= k;
@@ -1039,6 +1105,47 @@ pub fn mouse_step(g: GameCtx) {
         send_mouse_move(dx, dy);
     }
 }
+
+static KEYS_HELD: Mutex<u128> = Mutex::new(0);
+
+/// Presses / releases keyboard keys so they match `want` (bit = index into
+/// `KEYS`). Keys are let go whenever the game window is not in front.
+fn send_keys(want: u128) {
+    let want = if want != 0 && game_in_front() { want } else { 0 };
+    let mut held = KEYS_HELD.lock().unwrap_or_else(|e| e.into_inner());
+    let had = std::mem::replace(&mut *held, want);
+    drop(held);
+    for (i, (_, scan, ext)) in KEYS.iter().enumerate() {
+        let (was, is) = (had & (1u128 << i) != 0, want & (1u128 << i) != 0);
+        if was != is {
+            send_key(*scan, *ext, is);
+        }
+    }
+}
+
+#[cfg(windows)]
+fn send_key(scan: u16, extended: bool, down: bool) {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+        INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE, SendInput,
+    };
+    let mut flags = KEYEVENTF_SCANCODE;
+    if extended {
+        flags |= KEYEVENTF_EXTENDEDKEY;
+    }
+    if !down {
+        flags |= KEYEVENTF_KEYUP;
+    }
+    let input = INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: 0, wScan: scan, dwFlags: flags, time: 0, dwExtraInfo: 0 } },
+    };
+    unsafe {
+        SendInput(1, &input, std::mem::size_of::<INPUT>() as i32);
+    }
+}
+
+#[cfg(not(windows))]
+fn send_key(_scan: u16, _extended: bool, _down: bool) {}
 
 static MOUSE_BTNS: AtomicU32 = AtomicU32::new(0);
 
@@ -1496,5 +1603,33 @@ nope.btn1 = A
             assert_eq!(evaluate(&cfg, c, 1 << 16, 0).target.buttons, XI_A);
         }
         assert_eq!(evaluate(&cfg, Ctx::Menu, 1 << 16, 0).target.buttons, 0);
+    }
+
+    #[test]
+    fn trackpad_to_wasd_and_keyboard_keys() {
+        let (cfg, warns) = parse(
+            "any.touch0 = WASD\nany.touch1 = ARROWS\nany.btn1 = key_space+KEY_SHIFT\nany.btn2 = WASD\nany.btn3 = KEY_NOPE\nwasd_deadzone = 0.3\n",
+        );
+        assert_eq!(warns.len(), 2, "{warns:?}"); // WASD on a button, unknown key
+        let mut xy = [(0.5, 0.5); 8];
+        let k = |name: &str| key_bit(name);
+        // centre: nothing
+        assert_eq!(evaluate_xy(&cfg, Ctx::Foot, 0, 1, &xy).target.keys, 0);
+        // up (y small) = W; up-left = W + A
+        xy[0] = (0.5, 0.1);
+        assert_eq!(evaluate_xy(&cfg, Ctx::Foot, 0, 1, &xy).target.keys, k("W"));
+        xy[0] = (0.1, 0.1);
+        assert_eq!(evaluate_xy(&cfg, Ctx::Foot, 0, 1, &xy).target.keys, k("W") | k("A"));
+        xy[0] = (0.9, 0.5);
+        assert_eq!(evaluate_xy(&cfg, Ctx::Foot, 0, 1, &xy).target.keys, k("D"));
+        xy[0] = (0.5, 0.95);
+        assert_eq!(evaluate_xy(&cfg, Ctx::Foot, 0, 1, &xy).target.keys, k("S"));
+        // finger lifted: nothing, even off-centre
+        assert_eq!(evaluate_xy(&cfg, Ctx::Foot, 0, 0, &xy).target.keys, 0);
+        // right pad as arrows; button as space + shift
+        xy[1] = (0.5, 0.05);
+        assert_eq!(evaluate_xy(&cfg, Ctx::Foot, 0, 2, &xy).target.keys, k("UP"));
+        assert_eq!(evaluate_xy(&cfg, Ctx::Foot, 1 << 1, 0, &xy).target.keys, k("SPACE") | k("SHIFT"));
+        assert!(KEYS.len() < 128);
     }
 }
