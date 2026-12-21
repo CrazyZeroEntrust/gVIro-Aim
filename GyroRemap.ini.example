@@ -116,3 +116,12 @@
 # foot.touch0 = WASD
 # any.btn18 = KEY_SPACE
 # any.btn19 = KEY_SHIFT+KEY_W
+
+# Steady trackpad mouse clicks (map clicks etc.):
+# mouse_click_hold_ms: a click is held at least this long (catches flickery / very short clicks).
+# mouse_click_drag: pointer stays still during a click until the finger has moved this
+#   fraction of the pad (0 = off), so pressing the pad doesn't drag the map.
+# mouse_click_settle_ms: pointer stays still this long after the click is released.
+# mouse_click_hold_ms = 50
+# mouse_click_drag = 0.04
+# mouse_click_settle_ms = 80

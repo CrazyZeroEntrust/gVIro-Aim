@@ -301,6 +301,10 @@ pub struct RemapConfig {
     haptic_mode: u8,
     /// How far from the pad centre (0..1) a finger must be to press W/A/S/D.
     wasd_deadzone: f32,
+    /// Mouse click steadying (see `click_step`).
+    click_hold_ms: u32,
+    click_drag: f32,
+    click_settle_ms: u32,
     /// Bit n = SDL button n gives click feedback when it has an action.
     haptic_buttons: u32,
     shift: Option<Source>,
@@ -407,6 +411,9 @@ pub fn parse(text: &str) -> (RemapConfig, Vec<String>) {
         haptic_step: 0.05,
         haptic_mode: 0,
         wasd_deadzone: 0.35,
+        click_hold_ms: 50,
+        click_drag: 0.04,
+        click_settle_ms: 80,
         haptic_buttons: (1 << 20) | (1 << 21),
         ..RemapConfig::default()
     };
@@ -467,6 +474,21 @@ pub fn parse(text: &str) -> (RemapConfig, Vec<String>) {
                 Some(v) if key == "haptic_click" => cfg.haptic_click = v,
                 Some(v) => cfg.haptic_slide = v,
                 None => warnings.push(format!("line {}: {key} must be 0 (off) to 1", n + 1)),
+            }
+            continue;
+        }
+        if matches!(key.as_str(), "mouse_click_hold_ms" | "mouse_click_settle_ms") {
+            match val.parse::<u32>().ok().filter(|v| *v <= 500) {
+                Some(v) if key == "mouse_click_hold_ms" => cfg.click_hold_ms = v,
+                Some(v) => cfg.click_settle_ms = v,
+                None => warnings.push(format!("line {}: {key} must be 0 to 500", n + 1)),
+            }
+            continue;
+        }
+        if key == "mouse_click_drag" {
+            match val.parse::<f32>().ok().filter(|v| (0.0..=0.5).contains(v)) {
+                Some(v) => cfg.click_drag = v,
+                None => warnings.push(format!("line {}: mouse_click_drag must be 0 (off) to 0.5", n + 1)),
             }
             continue;
         }
@@ -725,6 +747,7 @@ pub fn load(path: &Path) {
     *CONFIG.write().unwrap_or_else(|e| e.into_inner()) = cfg;
     *TAPS.lock().unwrap_or_else(|e| e.into_inner()) = TapState::new();
     FILTER.lock().unwrap_or_else(|e| e.into_inner()).pos = [None; MAX_TOUCHPADS as usize];
+    *CLICKS.lock().unwrap_or_else(|e| e.into_inner()) = ClickState::new();
     *HAPTICS.lock().unwrap_or_else(|e| e.into_inner()) = HapticState::new();
     TAP_ACTIVE.store(0, Ordering::Release);
     *LOADED_MTIME.write().unwrap_or_else(|e| e.into_inner()) = mtime;
@@ -1014,6 +1037,81 @@ fn haptic_update(
     out
 }
 
+/// Steadies real mouse clicks made with a trackpad click. Pressing a pad moves
+/// the finger a little, which the map reads as a drag (or a click that never
+/// happened), so: (1) a click is held down for at least `click_hold_ms`, even if
+/// the pad's click bit lets go sooner (it can flicker); (2) mouse movement is
+/// frozen from the press until the finger has travelled `click_drag` of the pad,
+/// i.e. until it is a deliberate drag; (3) movement stays frozen `click_settle_ms`
+/// after release, for the finger's lift-off wobble.
+struct ClickState {
+    down_since: [Option<Instant>; 3],
+    eff: u8,
+    anchor: Option<(usize, (f32, f32))>,
+    drag_free: bool,
+    settle_until: Option<Instant>,
+}
+
+impl ClickState {
+    const fn new() -> Self {
+        Self { down_since: [None; 3], eff: 0, anchor: None, drag_free: false, settle_until: None }
+    }
+}
+
+static CLICKS: Mutex<ClickState> = Mutex::new(ClickState::new());
+
+/// Returns the mouse buttons to hold and whether finger movement must be ignored right now.
+fn click_step(
+    st: &mut ClickState,
+    cfg: &RemapConfig,
+    want: u8,
+    mouse_pads: u32,
+    touch: u32,
+    xy: &[(f32, f32); MAX_TOUCHPADS as usize],
+    now: Instant,
+) -> (u8, bool) {
+    let hold = Duration::from_millis(u64::from(cfg.click_hold_ms));
+    let had = st.eff;
+    let mut eff = 0u8;
+    for b in 0..3usize {
+        if want & (1 << b) != 0 {
+            st.down_since[b].get_or_insert(now);
+            eff |= 1 << b;
+        } else if let Some(t) = st.down_since[b] {
+            if now < t + hold {
+                eff |= 1 << b;
+            } else {
+                st.down_since[b] = None;
+            }
+        }
+    }
+    st.eff = eff;
+    if eff != 0 && had == 0 {
+        st.drag_free = cfg.click_drag <= 0.0;
+        st.settle_until = None;
+        st.anchor = (0..MAX_TOUCHPADS as usize)
+            .find(|n| mouse_pads & (1 << n) != 0 && touch & (1 << n) != 0)
+            .map(|n| (n, xy[n]));
+    }
+    if eff != 0 {
+        if !st.drag_free && let Some((n, a)) = st.anchor {
+            if touch & (1 << n) == 0 || (xy[n].0 - a.0).hypot(xy[n].1 - a.1) >= cfg.click_drag {
+                st.drag_free = true;
+            }
+        }
+        return (eff, !st.drag_free);
+    }
+    if had != 0 {
+        st.settle_until = (!st.drag_free).then(|| now + Duration::from_millis(u64::from(cfg.click_settle_ms)));
+        st.anchor = None;
+    }
+    let settling = st.settle_until.is_some_and(|u| now < u);
+    if !settling {
+        st.settle_until = None;
+    }
+    (0, settling)
+}
+
 struct MouseState {
     prev: [Option<(f32, f32)>; MAX_TOUCHPADS as usize],
     frac: (f32, f32),
@@ -1093,7 +1191,16 @@ pub fn mouse_step(g: GameCtx) {
             slot.extend(pulses);
         }
     }
-    send_mouse_buttons(ev.target.mbuttons);
+    let (eff_buttons, freeze) = click_step(
+        &mut CLICKS.lock().unwrap_or_else(|e| e.into_inner()),
+        &cfg,
+        ev.target.mbuttons,
+        ev.mouse_pads,
+        touch,
+        &xy,
+        Instant::now(),
+    );
+    send_mouse_buttons(eff_buttons);
     send_keys(ev.target.keys);
     let mut mcfg = cfg.mouse;
     if let Some((_, k)) = cfg.mouse_scales.iter().rev().find(|(c, _)| c.matches(context(g))) {
@@ -1101,7 +1208,7 @@ pub fn mouse_step(g: GameCtx) {
         mcfg.sens_y *= k;
     }
     let (dx, dy) = mouse_delta(&mut MOUSE.lock().unwrap_or_else(|e| e.into_inner()), mcfg, ev.mouse_pads, touch, &xy);
-    if (dx != 0 || dy != 0) && game_in_front() {
+    if (dx != 0 || dy != 0) && !freeze && game_in_front() {
         send_mouse_move(dx, dy);
     }
 }
@@ -1631,5 +1738,41 @@ nope.btn1 = A
         assert_eq!(evaluate_xy(&cfg, Ctx::Foot, 0, 2, &xy).target.keys, k("UP"));
         assert_eq!(evaluate_xy(&cfg, Ctx::Foot, 1 << 1, 0, &xy).target.keys, k("SPACE") | k("SHIFT"));
         assert!(KEYS.len() < 128);
+    }
+
+    #[test]
+    fn clicks_are_held_long_enough_and_freeze_the_pointer_until_a_real_drag() {
+        let (cfg, warns) = parse("any.touch1 = MOUSE\nany.btn21 = NONE+LMB\nmouse_click_hold_ms = 50\nmouse_click_drag = 0.04\nmouse_click_settle_ms = 80\n");
+        assert!(warns.is_empty(), "{warns:?}");
+        let mut st = ClickState::new();
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        let mut xy = [(0.5, 0.5); 8];
+        let pads = 1u32 << 1;
+        // no click: not frozen, nothing held
+        assert_eq!(click_step(&mut st, &cfg, 0, pads, pads, &xy, at(0)), (0, false));
+        // press: held, frozen
+        assert_eq!(click_step(&mut st, &cfg, 1, pads, pads, &xy, at(10)), (1, true));
+        // finger wobbles 0.02 (under the 0.04 drag threshold): still frozen
+        xy[1] = (0.52, 0.5);
+        assert_eq!(click_step(&mut st, &cfg, 1, pads, pads, &xy, at(30)), (1, true));
+        // click bit flickers off after 30 ms: held for the full 50 ms anyway
+        assert_eq!(click_step(&mut st, &cfg, 0, pads, pads, &xy, at(40)), (1, true));
+        assert_eq!(click_step(&mut st, &cfg, 0, pads, pads, &xy, at(55)), (1, true));
+        // 50 ms after the press it lets go, but movement stays frozen for the settle time
+        assert_eq!(click_step(&mut st, &cfg, 0, pads, pads, &xy, at(65)), (0, true));
+        assert_eq!(click_step(&mut st, &cfg, 0, pads, pads, &xy, at(140)), (0, true));
+        assert_eq!(click_step(&mut st, &cfg, 0, pads, pads, &xy, at(160)), (0, false));
+        // a deliberate drag (travel >= 0.04) unfreezes at once and does not settle afterwards
+        xy[1] = (0.5, 0.5);
+        assert_eq!(click_step(&mut st, &cfg, 1, pads, pads, &xy, at(300)), (1, true));
+        xy[1] = (0.6, 0.5);
+        assert_eq!(click_step(&mut st, &cfg, 1, pads, pads, &xy, at(320)), (1, false));
+        assert_eq!(click_step(&mut st, &cfg, 0, pads, pads, &xy, at(400)), (0, false));
+        // feature off
+        let (off, _) = parse("any.touch1 = MOUSE\nany.btn21 = LMB\nmouse_click_drag = 0\nmouse_click_hold_ms = 0\n");
+        let mut st = ClickState::new();
+        assert_eq!(click_step(&mut st, &off, 1, pads, pads, &xy, at(0)), (1, false));
+        assert_eq!(click_step(&mut st, &off, 0, pads, pads, &xy, at(1)), (0, false));
     }
 }
