@@ -51,7 +51,7 @@ jobs:
         run: |
           $stage = Join-Path $env:RUNNER_TEMP 'GyroAim-stage'
           New-Item -ItemType Directory -Force -Path $stage | Out-Null
-          Copy-Item 'target\release\GyroAim.dll', 'GyroAim.ini.example', 'README.md', 'LICENSE' -Destination $stage
+          Copy-Item 'target\release\GyroAim.dll', 'GyroAim.ini.example', 'GyroRemap.ini.example', 'README.md', 'LICENSE' -Destination $stage
 
           $zip = "GyroAim-$env:TAG-win64.zip"
           Compress-Archive -Path "$stage\*" -DestinationPath $zip -Force

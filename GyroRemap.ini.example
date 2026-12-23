@@ -12,7 +12,7 @@
 #   foot    = on foot or passenger seat      driving = driver / pilot seat
 #   menu    = pause, shop, modal (anything GyroAim treats as blocked)
 #   wheel   = the radial weapon wheel is open (wins over menu)
-#   radio   = the radio wheel is open; needs  radio_hud = 0x........  (see below)
+#   radio   = the wheel is open while you are in the driver seat (radio_hud below is optional)
 #   any     = always; the only one that works if GyroAim can't read this game build
 # sources:  btn0..btn25 (SDL gamepad button index), touch0..touch7 (finger on touchpad N)
 # targets:  A B X Y LB RB LS RS LT RT UP DOWN LEFT RIGHT START BACK (join with +)
@@ -37,7 +37,8 @@
 # shift+foot.btn16 = RS
 # any.touch0    = RS
 
-# Radio wheel detection: the mod needs the radio wheel's HUD component id.
+# Optional: a wheel opened in the driver seat already counts as the radio wheel.
+# To detect it by its own HUD component instead, find that component's id:
 # Turn on probe_hud, open and close the radio wheel a few times, then look in
 # GyroAim.log for  "HUD component 0x........ visible=true"  lines that flip with
 # the wheel. Put that id in radio_hud and turn probe_hud off again.

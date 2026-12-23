@@ -19,5 +19,6 @@ jobs:
           path: |
             target/release/GyroAim.dll
             GyroAim.ini.example
+            GyroRemap.ini.example
             README.md
             LICENSE

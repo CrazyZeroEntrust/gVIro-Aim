@@ -48,6 +48,12 @@ Verified against source for build `1.0.2.1` (`b99f876b...`, PE timestamp `1_794_
   - **Touchpad-touch gating / ratcheting (`touch_gate`):** Only turn the camera while at least one finger touches the DualSense or DualShock 4 touchpad — lift your thumb to reposition cleanly
   - **Gravity-based gyro steering (`steering`):** Pitch-invariant tilt steering wheel while driving, with configurable sensitivity, deadzone, and lock angle; auto-recenters on vehicle entry and on a quick **two-finger touchpad tap**, and pauses gyro aiming while steering is live (injected via `XInputGetState` in `xinput1_4.dll` / `xinput9_1_0.dll` / `xinput1_3.dll` without patching game memory)
 
+- **Steam Controller & extra-button remapping (experimental, new in v0.3.0):**
+  - Maps inputs XInput can't carry (2026 Steam Controller grips and trackpads, plus extra buttons on other non-Sony SDL3 gyro pads) to Xbox buttons, keyboard keys or mouse buttons
+  - Different actions on foot, driving, in the weapon or radio wheel, and in menus, with an optional hold-to-shift layer and tap / toggle rules
+  - Trackpads as a mouse, stick, WASD or arrow keys, with jitter filtering and haptics
+  - Off until you add rules: see [Remapping](#remapping-gyroremapini)
+
 ## Installation
 
 1. Copy `GyroAim.dll` into your compatibility layer's `mods\` folder (see [Compatibility](#compatibility) above).
@@ -84,6 +90,32 @@ Environment variables `LARP_DS_GYRO_*` override values from `GyroAim.ini` when s
 | `steering_deadzone_deg` | `LARP_DS_GYRO_STEERING_DEADZONE` | `1.5` | Steering tilt deadzone in degrees (`0.0`–`15.0`) |
 | `steering_lock_deg` | `LARP_DS_GYRO_STEERING_LOCK` | `45.0` | Tilt angle in degrees for full steering lock (`10.0`–`90.0`) |
 
+## Remapping (`GyroRemap.ini`)
+
+Experimental. Works with SDL3 gyro pads such as the 2026 Steam Controller while Steam Input is not running. DualShock 4 and DualSense are not supported here.
+
+1. Copy `GyroRemap.ini.example` to `mods\GyroRemap.ini`, beside `GyroAim.dll`.
+2. Press each grip and trackpad in-game, then look in `mods\GyroAim.log` for `SDL input changed` lines. They show the numbers to use (`buttons=16` is `btn16`, `touch=1` is `touch1`).
+3. Add rules as `<context>.<source> = <target>`. Edits are picked up within about two seconds.
+
+```ini
+# Right trackpad moves the mouse; clicking it is a left click
+any.touch1 = MOUSE
+any.btn21 = NONE+LMB
+
+# One grip, two jobs
+foot.btn16 = X
+driving.btn16 = LB
+
+# Aim with a grip (also turns gyro on with l2_hold)
+foot.btn17 = LT
+
+# Press once to hold the throttle, again to let go
+driving+radio.btn18 = toggle:RT
+```
+
+`GyroRemap.ini.example` documents every context, target and setting.
+
 ## Building from source
 
 Requires Rust (stable MSVC toolchain on Windows):
@@ -97,4 +129,4 @@ The built DLL is written to `target\release\GyroAim.dll`.
 
 ## License
 
-GPL-3.0-or-later. Calibration and report layouts reference [libsdl-org/SDL](https://github.com/libsdl-org/SDL) (`SDL_hidapi_ps5.c`, `SDL_hidapi_ps4.c`). Player/World-Space gyro projection formulas reference [GamepadMotionHelpers](https://github.com/JibbSmart/GamepadMotionHelpers) (MIT). Touchpad-touch gating, two-finger tap recentering, and gravity-tilt steering reference [joisful/vodka-dualsense](https://github.com/joisful/vodka-dualsense) (GPL-3.0). Extracted from the pure-Rust gyro aiming PR for [skuza-oss/vodka](https://github.com/skuza-oss/vodka).
+GPL-3.0-or-later. Calibration and report layouts reference [libsdl-org/SDL](https://github.com/libsdl-org/SDL) (`SDL_hidapi_ps5.c`, `SDL_hidapi_ps4.c`). Player/World-Space gyro projection formulas reference [GamepadMotionHelpers](https://github.com/JibbSmart/GamepadMotionHelpers) (MIT). Touchpad-touch gating, two-finger tap recentering, and gravity-tilt steering reference [joisful/vodka-dualsense](https://github.com/joisful/vodka-dualsense) (GPL-3.0). Steam Controller and context-aware remapping by [Sandhu-Saabji](https://github.com/Sandhu-Saabji/gVIro-Aim). Extracted from the pure-Rust gyro aiming PR for [skuza-oss/vodka](https://github.com/skuza-oss/vodka).
