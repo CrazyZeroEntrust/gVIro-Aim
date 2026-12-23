@@ -4,6 +4,10 @@ Standalone pure-Rust 6-DOF gyro aiming & tilt steering mod for [VODKA](https://g
 
 Drop `GyroAim.dll` into the layer's `mods\` folder — no custom fork or ViceHook required (uses ViceHook's `getGameBase` / `getGameVersion` as a fast path when installed, otherwise locates the mapped `1.0.2.1` image directly).
 
+https://github.com/user-attachments/assets/f190e0f2-e044-44b1-95f0-b73130ab2c6f
+
+## Screenshots
+
 ![GyroAim in-game live settings overlay](screenshots/overlay.jpg)
 
 ## Compatibility
