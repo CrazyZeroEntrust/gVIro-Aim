@@ -1,0 +1,129 @@
+# GyroRemap.ini: context-aware remapping of controller inputs that XInput
+# can't carry (Steam Controller grips, trackpad touch, misc buttons).
+# Place beside GyroAim.dll. Edits are picked up within ~2 seconds.
+#
+# 1) Press each grip / trackpad click with the game running, then read
+#    mods\GyroAim.log. Lines like
+#      SDL input changed ... buttons=16 touch=
+#    tell you the names to use: btn16, touch0, ...
+# 2) Write rules as   [shift+]<context>.<source> = <target>[+<target>...]
+#
+# contexts: foot | driving | radio | wheel | menu | any
+#   foot    = on foot or passenger seat      driving = driver / pilot seat
+#   menu    = pause, shop, modal (anything GyroAim treats as blocked)
+#   wheel   = the radial weapon wheel is open (wins over menu)
+#   radio   = the radio wheel is open; needs  radio_hud = 0x........  (see below)
+#   any     = always; the only one that works if GyroAim can't read this game build
+# sources:  btn0..btn25 (SDL gamepad button index), touch0..touch7 (finger on touchpad N)
+# targets:  A B X Y LB RB LS RS LT RT UP DOWN LEFT RIGHT START BACK (join with +)
+#           LSTICK / RSTICK: drive that stick from where a finger is on a trackpad
+#           (touch0 / touch1 sources only), e.g.  wheel.touch0 = LSTICK
+#           NONE = hide the source button from the game while the rule applies
+#           (e.g. the Steam Controller trackpad clicks btn20 / btn21 are sent to
+#           the game as View/Back by VODKA; `any.btn20 = NONE` stops that).
+#
+# Rules ADD inputs on top of the real ones; only NONE hides anything.
+# VODKA feeds the game from SDL3, so these rules are applied by hooking SDL's
+# button / trigger reads; the grips (btn16-19) are never given to the game
+# otherwise.
+# `shift` makes one source a hold-to-shift layer: rules without `shift+` apply
+# only while it is NOT held, rules with `shift+` only while it IS held.
+
+# shift = btn19
+
+# Example: same grip, different job per context
+# foot.btn16    = X
+# driving.btn16 = LB
+# shift+foot.btn16 = RS
+# any.touch0    = RS
+
+# Radio wheel detection: the mod needs the radio wheel's HUD component id.
+# Turn on probe_hud, open and close the radio wheel a few times, then look in
+# GyroAim.log for  "HUD component 0x........ visible=true"  lines that flip with
+# the wheel. Put that id in radio_hud and turn probe_hud off again.
+# radio_hud = 0x00000000
+# probe_hud = false
+
+# Example: left trackpad moves the selection while the weapon wheel is open
+# wheel.touch0 = LSTICK
+
+# Real mouse movement from a trackpad (sliding a finger moves the mouse, like a
+# laptop touchpad). Only sent while the game window is in front.
+# Sensitivity 1.0 = a swipe across the whole pad moves about 1200 pixels.
+# mouse_sensitivity = 1.0        # or mouse_sensitivity_x / mouse_sensitivity_y
+# mouse_invert_y = false
+# any.touch1 = MOUSE
+
+# Press vs hold. By default a rule is held: the game sees the target for as long
+# as you hold the source. Prefix the target with tap: and the game sees one short
+# press each time you push the source, however long you hold it.
+# tap_ms = 60
+# foot.btn16 = tap:Y
+# driving.btn17 = tap:LB+RB
+
+# Toggle (latch): one push holds the target down, the next push releases it.
+# Add (btnN) to name an extra button that always releases it. Leaving the rule's
+# context (e.g. getting out of the car) releases it too.
+# driving.btn16 = toggle:RT            # btn16 on / off
+# driving.btn17 = toggle(btn19):LB     # btn17 holds LB, btn19 (or btn17 again) releases
+
+# radio vs wheel: a wheel that opens while you are in the driver seat is the
+# radio wheel (radio.<source>); on foot it is the weapon wheel (wheel.<source>).
+# radio.touch0 = LSTICK
+
+# Several contexts at once: join them with +. A toggle stays held while you
+# move between them (e.g. open the radio wheel while driving).
+# driving+radio.btn16 = toggle:RT
+# foot+driving.btn17 = LB
+
+# Trackpad jitter filter (applies to MOUSE, LSTICK and RSTICK).
+# Deadzone: ignore finger movement smaller than this fraction of the pad.
+# Smoothing: average positions over this many milliseconds. 0 and 0 = off.
+# trackpad_deadzone = 0.003
+# trackpad_smoothing_ms = 15
+
+# Trackpad haptics.
+# haptic_click: strength 0..1 (0 = off) when a click source has an action in the
+#   current context; clicks with no action (or only NONE) stay silent.
+# haptic_buttons: which buttons count as clicks (default the trackpad clicks).
+# haptic_slide: strength of the light tick while sliding a finger on a pad that
+#   drives MOUSE / LSTICK / RSTICK; haptic_slide_step: travel per tick (pad fraction).
+# haptic_click = 0.6
+# haptic_click_ms = 40
+# haptic_buttons = btn20, btn21
+# haptic_slide = 0.15
+# haptic_slide_step = 0.05
+
+# haptic_mode: trackpad (default; the pad's own actuators; if they can't be
+# reached, clicks use the controller's rumble and slide ticks stay silent),
+# rumble, or both. A rumble pulse cuts off any game vibration playing at the time.
+# haptic_mode = trackpad
+
+# Real mouse clicks: LMB / RMB / MMB (also MOUSE1 / MOUSE2 / MOUSE3). Held while
+# the source is held; sent only while the game window is in front.
+# any.btn21 = NONE+LMB        # right trackpad click = left mouse click
+# any.btn20 = NONE+RMB
+
+# Mouse sensitivity per context: multiplies mouse_sensitivity while in those contexts.
+# mouse_scale.menu = 0.4                  # slower in the pause menu / map
+# mouse_scale.foot+driving+wheel = 1.0
+# Combine any contexts with + in rules too:
+# foot+driving+wheel.btn16 = A
+
+# Keyboard keys. Sent as real keyboard scancodes while the game window is in front.
+# WASD / ARROWS (trackpad sources only): finger position on the pad presses
+# W/A/S/D (or the arrow keys); wasd_deadzone is how far from centre it takes.
+# Other keys: KEY_<name>, e.g. KEY_SPACE, KEY_SHIFT, KEY_CTRL, KEY_E, KEY_F5, KEY_UP.
+# wasd_deadzone = 0.35
+# foot.touch0 = WASD
+# any.btn18 = KEY_SPACE
+# any.btn19 = KEY_SHIFT+KEY_W
+
+# Steady trackpad mouse clicks (map clicks etc.):
+# mouse_click_hold_ms: a click is held at least this long (catches flickery / very short clicks).
+# mouse_click_drag: pointer stays still during a click until the finger has moved this
+#   fraction of the pad (0 = off), so pressing the pad doesn't drag the map.
+# mouse_click_settle_ms: pointer stays still this long after the click is released.
+# mouse_click_hold_ms = 50
+# mouse_click_drag = 0.04
+# mouse_click_settle_ms = 80

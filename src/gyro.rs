@@ -9,10 +9,11 @@
 //! Calibration and report layouts reference libsdl-org/SDL release-3.4.20
 //! (`SDL_hidapi_ps5.c` and `SDL_hidapi_ps4.c`).
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::config::{ActivationMode, DrivingMode, GyroSpace, Settings};
+use crate::remap::GameCtx;
 
 pub const RIGHT_STICK_BUTTON: u32 = 1 << 7;
 
@@ -61,6 +62,9 @@ static DRIVING_SEAT: AtomicBool = AtomicBool::new(false);
 static WEAPON_HELD: AtomicBool = AtomicBool::new(false);
 static WEAPON_DETECTION_READY: AtomicBool = AtomicBool::new(false);
 static WORLD_PAUSED: AtomicBool = AtomicBool::new(false);
+/// The remap layer's game context, packed so readers never see a half-updated mix.
+/// Stays "unknown" until `game.rs` has read the game for the first time.
+static GAME_CTX: AtomicU8 = AtomicU8::new(GameCtx::UNKNOWN.to_bits());
 
 pub fn set_driving_seat(driving: bool) {
     DRIVING_SEAT.store(driving, Ordering::Release);
@@ -76,6 +80,26 @@ pub fn set_weapon_detection_ready(ready: bool) {
 
 pub fn set_world_paused(paused: bool) {
     WORLD_PAUSED.store(paused, Ordering::Release);
+}
+
+/// Publishes everything the remap layer needs to know about the game, in one store.
+pub fn set_game_ctx(ctx: GameCtx) {
+    GAME_CTX.store(ctx.to_bits(), Ordering::Release);
+}
+
+/// What the game is doing right now, for the remap layer.
+pub fn game_ctx() -> GameCtx {
+    GameCtx::from_bits(GAME_CTX.load(Ordering::Acquire))
+}
+
+/// Whether the local player is in a driver / pilot seat (as last refreshed).
+pub fn driving_seat() -> bool {
+    DRIVING_SEAT.load(Ordering::Acquire)
+}
+
+/// Whether a pause / frontend / modal / radial-wheel overlay is up.
+pub fn world_paused() -> bool {
+    WORLD_PAUSED.load(Ordering::Acquire)
 }
 
 #[derive(Clone, Copy, Debug, Default)]

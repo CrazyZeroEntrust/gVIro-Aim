@@ -2,9 +2,12 @@
 //! Read-only ECS and UI state inspection for GTA VI Xbox Series build 1.0.2.1.
 //! Zero game memory writes; every pointer-chasing read is fault-safe (`peek`).
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::{LazyLock, Mutex};
 
 use crate::gyro;
+use crate::remap::GameCtx;
 
 /// Title PE `TimeDateStamp` in build 1.0.2.1.
 pub const BUILD_TIMESTAMP: u32 = 1_794_606_036;
@@ -127,6 +130,14 @@ pub fn world_blocked() -> bool {
     if base == 0 {
         return false;
     }
+    blocked_in(base, weapon_wheel_open_in(base))
+}
+
+/// `world_blocked` with the weapon wheel's visibility already read.
+fn blocked_in(base: usize, wheel: bool) -> bool {
+    if wheel {
+        return true;
+    }
     let flag = |rva: usize| image::<u8>(base, rva).is_none_or(|b| b != 0);
     if flag(UI_FRONTEND_ACTIVE)
         || flag(USER_PAUSE)
@@ -144,7 +155,7 @@ pub fn world_blocked() -> bool {
     }
     if let Some((entries, count)) = hud_table(base) {
         let vis = |hash| hud_comp_visible(base, entries, count, hash).unwrap_or(false);
-        if vis(HUD_PAUSE_MENU) || vis(HUD_SHOP_MENU) || vis(HUD_QUICK_SELECT) {
+        if vis(HUD_PAUSE_MENU) || vis(HUD_SHOP_MENU) {
             return true;
         }
     }
@@ -157,17 +168,19 @@ pub fn refresh_context() -> (bool, bool) {
     if base == 0 {
         return (false, false);
     }
-    let blocked = world_blocked();
+    // Read everything first and publish afterwards: the wheel is read once, so
+    // it can't be "blocked" and yet not a wheel, and the remap layer gets the
+    // whole context in one store.
+    let wheel = weapon_wheel_open_in(base);
+    let blocked = blocked_in(base, wheel);
+    let seat = in_driving_seat_in(base).unwrap_or(false);
+    let driving = seat && !blocked;
+    let radio = !blocked && radio_open_in(base);
     gyro::set_world_paused(blocked);
-    if blocked {
-        gyro::set_driving_seat(false);
-        gyro::set_weapon_held(false);
-        return (false, true);
-    }
-    let driving = in_driving_seat_in(base).unwrap_or(false);
     gyro::set_driving_seat(driving);
-    gyro::set_weapon_held(holding_weapon_in(base).unwrap_or(false));
-    (driving, false)
+    gyro::set_weapon_held(!blocked && holding_weapon_in(base).unwrap_or(false));
+    gyro::set_game_ctx(GameCtx::from_state(seat, driving, blocked, radio, wheel));
+    (driving, blocked)
 }
 
 pub fn engine_time_ms() -> u32 {
@@ -195,19 +208,84 @@ fn hud_comp_visible(base: usize, entries: u64, count: usize, hash: u32) -> Optio
             std::cmp::Ordering::Greater => hi = mid,
             std::cmp::Ordering::Equal => {
                 let comp = peek_ptr(entry + 8)?;
-                let vtbl = peek_ptr(comp)?;
-                if peek::<u64>(vtbl + 0x28)? != (base + HUD_STD_STATE_VFN) as u64 {
-                    return None;
-                }
-                if peek::<u8>(comp + 0x3a)? != 2 || peek::<u16>(comp + 0x38)? != 0 {
-                    return Some(false);
-                }
-                let vis = peek::<u32>(comp + 0x34)?;
-                return Some((vis & 2) != 0 || (vis & 1) == 0);
+                return comp_visible(base, comp);
             }
         }
     }
     None
+}
+
+/// Visibility of one HUD component (`None` when it is not a standard-state one).
+fn comp_visible(base: usize, comp: u64) -> Option<bool> {
+    let vtbl = peek_ptr(comp)?;
+    if peek::<u64>(vtbl + 0x28)? != (base + HUD_STD_STATE_VFN) as u64 {
+        return None;
+    }
+    if peek::<u8>(comp + 0x3a)? != 2 || peek::<u16>(comp + 0x38)? != 0 {
+        return Some(false);
+    }
+    let vis = peek::<u32>(comp + 0x34)?;
+    Some((vis & 2) != 0 || (vis & 1) == 0)
+}
+
+static RADIO_HASH: AtomicU32 = AtomicU32::new(0);
+static PROBE_HUD: AtomicBool = AtomicBool::new(false);
+static HUD_SNAPSHOT: LazyLock<Mutex<HashMap<u32, bool>>> = LazyLock::new(Mutex::default);
+
+/// Applies `radio_hud` / `probe_hud` from `GyroRemap.ini`.
+pub fn configure_hud(radio_hash: Option<u32>, probe: bool) {
+    let new = radio_hash.unwrap_or(0);
+    if RADIO_HASH.swap(new, Ordering::AcqRel) != new {
+        tracing::info!(radio_hud = format_args!("{new:#010x}"), "GyroAim radio wheel HUD id set");
+    }
+    if PROBE_HUD.swap(probe, Ordering::AcqRel) != probe {
+        tracing::info!(probe, "GyroAim HUD probe toggled");
+        HUD_SNAPSHOT.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    }
+}
+
+fn weapon_wheel_open_in(base: usize) -> bool {
+    hud_table(base)
+        .and_then(|(entries, count)| hud_comp_visible(base, entries, count, HUD_QUICK_SELECT))
+        .unwrap_or(false)
+}
+
+fn radio_open_in(base: usize) -> bool {
+    let hash = RADIO_HASH.load(Ordering::Acquire);
+    if hash == 0 {
+        return false;
+    }
+    hud_table(base)
+        .and_then(|(entries, count)| hud_comp_visible(base, entries, count, hash))
+        .unwrap_or(false)
+}
+
+/// When `probe_hud` is on, logs every HUD component whose visibility changed
+/// since the last call, as `HUD component 0x.... visible=true|false`. Open the
+/// radio wheel and look for the id that flips with it.
+pub fn probe_hud_changes() {
+    if !PROBE_HUD.load(Ordering::Acquire) {
+        return;
+    }
+    let base = title_base();
+    let Some((entries, count)) = (base != 0).then(|| hud_table(base)).flatten() else {
+        return;
+    };
+    let mut snap = HUD_SNAPSHOT.lock().unwrap_or_else(|e| e.into_inner());
+    for i in 0..count {
+        let entry = entries + (i * 16) as u64;
+        let (Some(hash), Some(comp)) = (peek::<u32>(entry), peek_ptr(entry + 8)) else {
+            continue;
+        };
+        let Some(vis) = comp_visible(base, comp) else {
+            continue;
+        };
+        if let Some(prev) = snap.insert(hash, vis)
+            && prev != vis
+        {
+            tracing::info!("GyroAim HUD component {hash:#010x} visible={vis}");
+        }
+    }
 }
 
 fn ecs_slot_with_size(ent_idx: usize, stride: usize, map: u64, pools: u64, comp_id: usize) -> Option<(u64, u64)> {

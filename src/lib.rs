@@ -13,9 +13,11 @@ pub mod hid;
 pub mod hook;
 pub mod input;
 pub mod menu;
+pub mod remap;
 pub mod sdl;
 pub mod steering;
 pub mod touchpad;
+pub mod trackpad_haptics;
 pub mod update;
 
 use std::ffi::c_void;
@@ -71,6 +73,12 @@ fn init(module_raw: usize) {
         menu_key = %config::format_vk(settings.menu_vk),
         "{NAME} initialized"
     );
+    let remap_path = dir.join("GyroRemap.ini");
+    remap::load(&remap_path);
+    {
+        let (radio, probe) = remap::hud_settings();
+        game::configure_hud(radio, probe);
+    }
     menu::start();
     hid::start();
     sdl::start();
@@ -88,22 +96,53 @@ fn init(module_raw: usize) {
         }
         Err(err) => {
             hook::mark_failed();
-            tracing::warn!(%err, "{NAME} could not install look_pull hook; staying idle");
-            return;
+            tracing::warn!(%err, "{NAME} could not install look_pull hook; gyro stays idle and only `any` remap rules apply");
+            // The game can't be read, so the remap context stays unknown; keep
+            // picking up edits to the rules.
+            loop {
+                std::thread::sleep(Duration::from_secs(2));
+                remap::reload_if_changed(&remap_path);
+            }
         }
     }
 
     // The game may load XInput after the camera hook is in: keep trying.
     let mut xinput_hooked = steering::install_xinput_hook();
     let mut last_xinput_try = std::time::Instant::now();
+    let mut last_remap_check = std::time::Instant::now();
+    let mut last_ctx: Option<(bool, bool, bool, bool)> = None;
+    let mut last_probe = std::time::Instant::now();
+    let mut last_stats = std::time::Instant::now();
 
     loop {
         if !xinput_hooked && last_xinput_try.elapsed() >= Duration::from_secs(2) {
             last_xinput_try = std::time::Instant::now();
             xinput_hooked = steering::install_xinput_hook();
         }
+        if last_remap_check.elapsed() >= Duration::from_secs(2) {
+            last_remap_check = std::time::Instant::now();
+            remap::reload_if_changed(&remap_path);
+            let (radio, probe) = remap::hud_settings();
+            game::configure_hud(radio, probe);
+        }
         let cur = config::current();
         let (driving, blocked) = game::refresh_context();
+        let (radio, wheel) = {
+            let gc = gyro::game_ctx();
+            (gc.radio, gc.wheel)
+        };
+        if last_ctx != Some((driving, blocked, radio, wheel)) {
+            last_ctx = Some((driving, blocked, radio, wheel));
+            tracing::info!(driving, blocked, radio, wheel, "GyroAim context changed");
+        }
+        if last_probe.elapsed() >= Duration::from_millis(250) {
+            last_probe = std::time::Instant::now();
+            game::probe_hud_changes();
+        }
+        if last_stats.elapsed() >= Duration::from_secs(15) {
+            last_stats = std::time::Instant::now();
+            tracing::info!(calls = ?steering::xinput_call_counts(), "GyroAim XInputGetState calls per slot");
+        }
         steering::update_context(cur.steering, driving, blocked, std::time::Instant::now());
         std::thread::sleep(Duration::from_millis(4));
     }
