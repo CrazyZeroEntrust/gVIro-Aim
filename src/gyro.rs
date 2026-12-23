@@ -9,10 +9,11 @@
 //! Calibration and report layouts reference libsdl-org/SDL release-3.4.20
 //! (`SDL_hidapi_ps5.c` and `SDL_hidapi_ps4.c`).
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::config::{ActivationMode, DrivingMode, GyroSpace, Settings};
+use crate::remap::GameCtx;
 
 pub const RIGHT_STICK_BUTTON: u32 = 1 << 7;
 
@@ -61,14 +62,9 @@ static DRIVING_SEAT: AtomicBool = AtomicBool::new(false);
 static WEAPON_HELD: AtomicBool = AtomicBool::new(false);
 static WEAPON_DETECTION_READY: AtomicBool = AtomicBool::new(false);
 static WORLD_PAUSED: AtomicBool = AtomicBool::new(false);
-static RADIO_OPEN: AtomicBool = AtomicBool::new(false);
-static WEAPON_WHEEL: AtomicBool = AtomicBool::new(false);
-/// Driver seat, kept up to date even while the game is blocked (for the radio-wheel context).
-static SEAT_RAW: AtomicBool = AtomicBool::new(false);
-
-pub fn set_seat_raw(seat: bool) {
-    SEAT_RAW.store(seat, Ordering::Release);
-}
+/// The remap layer's game context, packed so readers never see a half-updated mix.
+/// Stays "unknown" until `game.rs` has read the game for the first time.
+static GAME_CTX: AtomicU8 = AtomicU8::new(GameCtx::UNKNOWN.to_bits());
 
 pub fn set_driving_seat(driving: bool) {
     DRIVING_SEAT.store(driving, Ordering::Release);
@@ -86,33 +82,14 @@ pub fn set_world_paused(paused: bool) {
     WORLD_PAUSED.store(paused, Ordering::Release);
 }
 
-pub fn set_weapon_wheel(open: bool) {
-    WEAPON_WHEEL.store(open, Ordering::Release);
+/// Publishes everything the remap layer needs to know about the game, in one store.
+pub fn set_game_ctx(ctx: GameCtx) {
+    GAME_CTX.store(ctx.to_bits(), Ordering::Release);
 }
 
-/// Whether the radial weapon wheel is up.
-pub fn weapon_wheel() -> bool {
-    WEAPON_WHEEL.load(Ordering::Acquire)
-}
-
-/// Everything the remap layer needs to know about the game, in one value.
-pub fn game_ctx() -> crate::remap::GameCtx {
-    crate::remap::GameCtx::from_state(
-        SEAT_RAW.load(Ordering::Acquire),
-        driving_seat(),
-        world_paused(),
-        radio_open(),
-        weapon_wheel(),
-    )
-}
-
-pub fn set_radio_open(open: bool) {
-    RADIO_OPEN.store(open, Ordering::Release);
-}
-
-/// Whether the radio wheel is up (needs `radio_hud` in `GyroRemap.ini`).
-pub fn radio_open() -> bool {
-    RADIO_OPEN.load(Ordering::Acquire)
+/// What the game is doing right now, for the remap layer.
+pub fn game_ctx() -> GameCtx {
+    GameCtx::from_bits(GAME_CTX.load(Ordering::Acquire))
 }
 
 /// Whether the local player is in a driver / pilot seat (as last refreshed).

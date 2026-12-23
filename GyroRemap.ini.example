@@ -13,6 +13,7 @@
 #   menu    = pause, shop, modal (anything GyroAim treats as blocked)
 #   wheel   = the radial weapon wheel is open (wins over menu)
 #   radio   = the radio wheel is open; needs  radio_hud = 0x........  (see below)
+#   any     = always; the only one that works if GyroAim can't read this game build
 # sources:  btn0..btn25 (SDL gamepad button index), touch0..touch7 (finger on touchpad N)
 # targets:  A B X Y LB RB LS RS LT RT UP DOWN LEFT RIGHT START BACK (join with +)
 #           LSTICK / RSTICK: drive that stick from where a finger is on a trackpad
@@ -81,7 +82,7 @@
 # trackpad_deadzone = 0.003
 # trackpad_smoothing_ms = 15
 
-# Trackpad haptics (a short rumble pulse through SDL's rumble).
+# Trackpad haptics.
 # haptic_click: strength 0..1 (0 = off) when a click source has an action in the
 #   current context; clicks with no action (or only NONE) stay silent.
 # haptic_buttons: which buttons count as clicks (default the trackpad clicks).
@@ -93,8 +94,9 @@
 # haptic_slide = 0.15
 # haptic_slide_step = 0.05
 
-# haptic_mode: trackpad (default; the pad's own actuators, falls back to the
-# controller's rumble if they can't be reached), rumble, or both.
+# haptic_mode: trackpad (default; the pad's own actuators; if they can't be
+# reached, clicks use the controller's rumble and slide ticks stay silent),
+# rumble, or both. A rumble pulse cuts off any game vibration playing at the time.
 # haptic_mode = trackpad
 
 # Real mouse clicks: LMB / RMB / MMB (also MOUSE1 / MOUSE2 / MOUSE3). Held while

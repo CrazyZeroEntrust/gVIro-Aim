@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{LazyLock, Mutex};
 
 use crate::gyro;
+use crate::remap::GameCtx;
 
 /// Title PE `TimeDateStamp` in build 1.0.2.1.
 pub const BUILD_TIMESTAMP: u32 = 1_794_606_036;
@@ -129,6 +130,14 @@ pub fn world_blocked() -> bool {
     if base == 0 {
         return false;
     }
+    blocked_in(base, weapon_wheel_open_in(base))
+}
+
+/// `world_blocked` with the weapon wheel's visibility already read.
+fn blocked_in(base: usize, wheel: bool) -> bool {
+    if wheel {
+        return true;
+    }
     let flag = |rva: usize| image::<u8>(base, rva).is_none_or(|b| b != 0);
     if flag(UI_FRONTEND_ACTIVE)
         || flag(USER_PAUSE)
@@ -146,7 +155,7 @@ pub fn world_blocked() -> bool {
     }
     if let Some((entries, count)) = hud_table(base) {
         let vis = |hash| hud_comp_visible(base, entries, count, hash).unwrap_or(false);
-        if vis(HUD_PAUSE_MENU) || vis(HUD_SHOP_MENU) || vis(HUD_QUICK_SELECT) {
+        if vis(HUD_PAUSE_MENU) || vis(HUD_SHOP_MENU) {
             return true;
         }
     }
@@ -159,23 +168,19 @@ pub fn refresh_context() -> (bool, bool) {
     if base == 0 {
         return (false, false);
     }
-    let blocked = world_blocked();
+    // Read everything first and publish afterwards: the wheel is read once, so
+    // it can't be "blocked" and yet not a wheel, and the remap layer gets the
+    // whole context in one store.
+    let wheel = weapon_wheel_open_in(base);
+    let blocked = blocked_in(base, wheel);
+    let seat = in_driving_seat_in(base).unwrap_or(false);
+    let driving = seat && !blocked;
+    let radio = !blocked && radio_open_in(base);
     gyro::set_world_paused(blocked);
-    if blocked {
-        gyro::set_driving_seat(false);
-        gyro::set_seat_raw(in_driving_seat_in(base).unwrap_or(false));
-        gyro::set_weapon_held(false);
-        gyro::set_radio_open(false);
-        gyro::set_weapon_wheel(weapon_wheel_open_in(base));
-        return (false, true);
-    }
-    let driving = in_driving_seat_in(base).unwrap_or(false);
     gyro::set_driving_seat(driving);
-    gyro::set_seat_raw(driving);
-    gyro::set_weapon_wheel(false);
-    gyro::set_radio_open(radio_open_in(base));
-    gyro::set_weapon_held(holding_weapon_in(base).unwrap_or(false));
-    (driving, false)
+    gyro::set_weapon_held(!blocked && holding_weapon_in(base).unwrap_or(false));
+    gyro::set_game_ctx(GameCtx::from_state(seat, driving, blocked, radio, wheel));
+    (driving, blocked)
 }
 
 pub fn engine_time_ms() -> u32 {

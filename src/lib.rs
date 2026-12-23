@@ -96,8 +96,13 @@ fn init(module_raw: usize) {
         }
         Err(err) => {
             hook::mark_failed();
-            tracing::warn!(%err, "{NAME} could not install look_pull hook; staying idle");
-            return;
+            tracing::warn!(%err, "{NAME} could not install look_pull hook; gyro stays idle and only `any` remap rules apply");
+            // The game can't be read, so the remap context stays unknown; keep
+            // picking up edits to the rules.
+            loop {
+                std::thread::sleep(Duration::from_secs(2));
+                remap::reload_if_changed(&remap_path);
+            }
         }
     }
 

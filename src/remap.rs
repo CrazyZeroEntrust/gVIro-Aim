@@ -54,22 +54,43 @@ pub const MAX_SDL_BUTTONS: u32 = 32;
 /// Touchpads tracked (one bit each).
 pub const MAX_TOUCHPADS: u32 = 8;
 
+/// SDL buttons of the trackpad clicks: touchpad 0 (left) and touchpad 1 (right).
+const LEFT_PAD_CLICK: u8 = 20;
+const RIGHT_PAD_CLICK: u8 = 21;
+
 static SDL_BUTTONS: AtomicU32 = AtomicU32::new(0);
 static SDL_TOUCH: AtomicU32 = AtomicU32::new(0);
 /// Last finger position per touchpad, normalised 0..=1 with (0, 0) top-left.
 static TOUCH_XY: LazyLock<Mutex<[(f32, f32); MAX_TOUCHPADS as usize]>> =
     LazyLock::new(|| Mutex::new([(0.5, 0.5); MAX_TOUCHPADS as usize]));
 
-/// Called by the SDL poll thread every tick with the OR of all pads.
-pub fn publish_sdl(buttons: u32, touch: u32, xy: [(f32, f32); MAX_TOUCHPADS as usize]) {
+/// Bit n = the position of touchpad n now comes from another finger than last tick.
+static TOUCH_SWITCHED: AtomicU32 = AtomicU32::new(0);
+
+/// Called by the SDL poll thread every tick with the OR of all pads. `switched`
+/// marks touchpads whose position jumped to another finger, which is not movement.
+pub fn publish_sdl(buttons: u32, touch: u32, xy: [(f32, f32); MAX_TOUCHPADS as usize], switched: u32) {
     SDL_BUTTONS.store(buttons, Ordering::Release);
     SDL_TOUCH.store(touch, Ordering::Release);
     let (smooth_ms, dead) = {
         let cfg = CONFIG.read().unwrap_or_else(|e| e.into_inner());
         (cfg.smooth_ms, cfg.deadzone)
     };
-    let filtered = filter_touch(&mut FILTER.lock().unwrap_or_else(|e| e.into_inner()), smooth_ms, dead, touch, xy, Instant::now());
+    TOUCH_SWITCHED.store(switched, Ordering::Release);
+    let mut filter = FILTER.lock().unwrap_or_else(|e| e.into_inner());
+    forget_positions(&mut filter.pos, switched);
+    let filtered = filter_touch(&mut filter, smooth_ms, dead, touch, xy, Instant::now());
+    drop(filter);
     *TOUCH_XY.lock().unwrap_or_else(|e| e.into_inner()) = filtered;
+}
+
+/// Clears the remembered position of every touchpad in `pads`, so the next one starts afresh.
+fn forget_positions(pos: &mut [Option<(f32, f32)>; MAX_TOUCHPADS as usize], pads: u32) {
+    for (n, p) in pos.iter_mut().enumerate() {
+        if pads & (1 << n) != 0 {
+            *p = None;
+        }
+    }
 }
 
 struct FilterState {
@@ -132,6 +153,8 @@ pub enum Ctx {
     Wheel,
     /// Pause / frontend / modal / radial weapon wheel (anything `world_blocked`).
     Menu,
+    /// The game can't be read (yet, or not this build): only `any` rules apply.
+    Unknown,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -231,8 +254,17 @@ pub struct Eval {
     pub right: Option<(f32, f32)>,
     /// Bit n = touchpad n is currently in mouse mode (rule matched, finger down).
     pub mouse_pads: u32,
+    /// Bit n = touchpad n's own click (or touch) is what holds a mouse button.
+    pub click_pads: u32,
     /// Bit n = touchpad n currently drives a stick.
     pub stick_pads: u32,
+}
+
+impl Eval {
+    /// While the settings overlay is open nothing is injected, but hidden buttons stay hidden.
+    fn hidden_only(self) -> Self {
+        Self { suppress_sdl: self.suppress_sdl, ..Self::default() }
+    }
 }
 
 /// What the game is doing right now, as `game.rs` reads it.
@@ -243,6 +275,8 @@ pub struct GameCtx {
     pub blocked: bool,
     pub radio: bool,
     pub wheel: bool,
+    /// The game's state has not been read, so none of the above means anything.
+    pub unknown: bool,
 }
 
 /// `mouse_sensitivity` etc. in `GyroRemap.ini`.
@@ -264,6 +298,26 @@ impl Default for MouseCfg {
 const MOUSE_PX_PER_PAD: f32 = 1200.0;
 
 impl GameCtx {
+    pub const UNKNOWN: Self = Self { driving: false, blocked: false, radio: false, wheel: false, unknown: true };
+
+    pub const fn to_bits(self) -> u8 {
+        self.driving as u8
+            | (self.blocked as u8) << 1
+            | (self.radio as u8) << 2
+            | (self.wheel as u8) << 3
+            | (self.unknown as u8) << 4
+    }
+
+    pub const fn from_bits(b: u8) -> Self {
+        Self {
+            driving: b & 1 != 0,
+            blocked: b & 2 != 0,
+            radio: b & 4 != 0,
+            wheel: b & 8 != 0,
+            unknown: b & 16 != 0,
+        }
+    }
+
     /// Builds the context from the raw game state. `seat` is "in the driver
     /// seat", read even while the wheel has the game blocked. In this build the
     /// radio wheel is the same HUD component as the weapon wheel, so a wheel that
@@ -277,6 +331,7 @@ impl GameCtx {
             blocked: paused && !radio_by_seat,
             radio: radio_hud || radio_by_seat,
             wheel: wheel_hud && !radio_by_seat,
+            unknown: false,
         }
     }
 }
@@ -321,7 +376,9 @@ impl RemapConfig {
 }
 
 pub fn context(g: GameCtx) -> Ctx {
-    if g.wheel {
+    if g.unknown {
+        Ctx::Unknown
+    } else if g.wheel {
         Ctx::Wheel
     } else if g.blocked {
         Ctx::Menu
@@ -696,6 +753,14 @@ pub fn evaluate_xy(
             out.target.mouse |= rule.target.mouse;
             out.target.mbuttons |= rule.target.mbuttons;
             out.target.keys |= rule.target.keys;
+            if rule.target.mbuttons != 0 {
+                out.click_pads |= match rule.source {
+                    Source::Btn(LEFT_PAD_CLICK) => 1,
+                    Source::Btn(RIGHT_PAD_CLICK) => 1 << 1,
+                    Source::Btn(_) => 0,
+                    Source::Touch(n) => 1u32 << n,
+                };
+            }
             if let Source::Touch(n) = rule.source {
                 if rule.target.mouse {
                     out.mouse_pads |= 1u32 << n;
@@ -735,21 +800,40 @@ pub fn evaluate_xy(
 static CONFIG: LazyLock<RwLock<RemapConfig>> = LazyLock::new(RwLock::default);
 static LOADED_MTIME: LazyLock<RwLock<Option<SystemTime>>> = LazyLock::new(RwLock::default);
 
-/// Loads (or reloads) the rules. A missing file means "no remapping".
+/// The rules file as text; a missing file is empty ("no remapping"). Bytes that
+/// aren't UTF-8 (an accent in a comment saved as ANSI) don't lose the rest.
+fn read_rules(path: &Path) -> std::io::Result<String> {
+    match std::fs::read(path) {
+        Ok(bytes) => Ok(String::from_utf8_lossy(&bytes).trim_start_matches('\u{feff}').to_string()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+        Err(e) => Err(e),
+    }
+}
+
+/// Loads (or reloads) the rules. When the file exists but can't be read (say, an
+/// editor has it locked) the current rules stay and the next check tries again.
 pub fn load(path: &Path) {
     let mtime = std::fs::metadata(path).and_then(|m| m.modified()).ok();
-    let text = std::fs::read_to_string(path).unwrap_or_default();
+    let text = match read_rules(path) {
+        Ok(text) => text,
+        Err(err) => {
+            tracing::warn!(%err, path = %path.display(), "GyroAim could not read the remap rules; keeping the current ones");
+            return;
+        }
+    };
     let (cfg, warnings) = parse(&text);
     for w in warnings {
         tracing::warn!("GyroRemap.ini {w}");
     }
     tracing::info!(rules = cfg.len(), path = %path.display(), "GyroAim loaded remap rules");
-    *CONFIG.write().unwrap_or_else(|e| e.into_inner()) = cfg;
-    *TAPS.lock().unwrap_or_else(|e| e.into_inner()) = TapState::new();
+    // Held until the per-rule state is reset too, so new rules never run on old state.
+    let mut live = CONFIG.write().unwrap_or_else(|e| e.into_inner());
+    *live = cfg;
+    *TAPS.lock().unwrap_or_else(|e| e.into_inner()) = TapState::all_down();
+    TAP_ACTIVE.store(0, Ordering::Release);
     FILTER.lock().unwrap_or_else(|e| e.into_inner()).pos = [None; MAX_TOUCHPADS as usize];
     *CLICKS.lock().unwrap_or_else(|e| e.into_inner()) = ClickState::new();
     *HAPTICS.lock().unwrap_or_else(|e| e.into_inner()) = HapticState::new();
-    TAP_ACTIVE.store(0, Ordering::Release);
     *LOADED_MTIME.write().unwrap_or_else(|e| e.into_inner()) = mtime;
 }
 
@@ -761,26 +845,29 @@ pub fn reload_if_changed(path: &Path) {
     }
 }
 
-/// ORs the mapped inputs into an XInput gamepad. Returns `true` when anything
-/// was added so the caller can bump the packet number.
+/// Hides `NONE` sources from an XInput gamepad and ORs the mapped inputs in.
+/// Returns `true` when that changed anything.
 /// (Stick targets work only on the SDL path, which is what VODKA uses.)
 pub fn apply(buttons: &mut u16, lt: &mut u8, rt: &mut u8, g: GameCtx) -> bool {
     let cfg = CONFIG.read().unwrap_or_else(|e| e.into_inner());
     if cfg.is_empty() {
         return false;
     }
-    let t = evaluate(&cfg, context(g), SDL_BUTTONS.load(Ordering::Acquire), SDL_TOUCH.load(Ordering::Acquire)).target;
-    if t.buttons == 0 && !t.lt && !t.rt {
-        return false;
-    }
-    *buttons |= t.buttons;
+    let ev = evaluate(&cfg, context(g), SDL_BUTTONS.load(Ordering::Acquire), SDL_TOUCH.load(Ordering::Acquire));
+    let t = ev.target;
+    let hidden = SDL_BUTTON_TO_XI
+        .iter()
+        .filter(|(b, _)| ev.suppress_sdl & (1u32 << b) != 0)
+        .fold(0u16, |acc, (_, xi)| acc | xi);
+    let before = (*buttons, *lt, *rt);
+    *buttons = (*buttons & !hidden) | t.buttons;
     if t.lt {
         *lt = 255;
     }
     if t.rt {
         *rt = 255;
     }
-    true
+    before != (*buttons, *lt, *rt)
 }
 
 /// `SDL_GamepadButton` index -> the Xbox bit VODKA gives the title for it.
@@ -805,13 +892,14 @@ fn current_eval(g: GameCtx) -> Option<Eval> {
     let cfg = CONFIG.read().unwrap_or_else(|e| e.into_inner());
     (!cfg.is_empty()).then(|| {
         let xy = *TOUCH_XY.lock().unwrap_or_else(|e| e.into_inner());
-        evaluate_xy(
+        let ev = evaluate_xy(
             &cfg,
             context(g),
             SDL_BUTTONS.load(Ordering::Acquire),
             SDL_TOUCH.load(Ordering::Acquire),
             &xy,
-        )
+        );
+        if crate::menu::is_open() { ev.hidden_only() } else { ev }
     })
 }
 
@@ -859,7 +947,7 @@ pub fn sdl_axis(axis: i32, real: i16, g: GameCtx) -> i16 {
 static TAP_ACTIVE: AtomicU64 = AtomicU64::new(0);
 
 struct TapState {
-    /// Was the rule's source down (and the rule applicable) last tick?
+    /// Was the rule's source down last tick (whether or not the rule applied)?
     was: u64,
     /// Was a toggle rule's off-button down last tick?
     off_was: u64,
@@ -872,12 +960,34 @@ impl TapState {
     const fn new() -> Self {
         Self { was: 0, off_was: 0, latched: 0, until: [None; 64] }
     }
+
+    /// Treats every source as already down, so a button held right now needs a
+    /// release before it counts as a press.
+    const fn all_down() -> Self {
+        Self { was: u64::MAX, off_was: u64::MAX, latched: 0, until: [None; 64] }
+    }
 }
 
 static TAPS: Mutex<TapState> = Mutex::new(TapState::new());
 
-/// Pure core of `tap:` rules: starts a pulse on each new press, ends it after
-/// `tap_ms`. Returns the bitset of rules whose pulse is active at `now`.
+/// `(sources down, off-buttons down)` of the tap / toggle rules, as rule bitsets.
+fn rule_sources(cfg: &RemapConfig, buttons: u32, touch: u32) -> (u64, u64) {
+    let (mut down, mut off) = (0u64, 0u64);
+    for (i, r) in cfg.rules.iter().enumerate().take(64).filter(|(_, r)| r.tap || r.toggle) {
+        if pressed(r.source, buttons, touch) {
+            down |= 1 << i;
+        }
+        if r.off.is_some_and(|o| pressed(o, buttons, touch)) {
+            off |= 1 << i;
+        }
+    }
+    (down, off)
+}
+
+/// Pure core of `tap:` / `toggle:` rules: a new press starts a `tap_ms` pulse or
+/// flips the latch. Returns the bitset of rules whose target is on at `now`.
+/// Only a real press counts: a button already held when the rule starts to
+/// apply (new context or shift layer) does nothing until it is pressed again.
 fn tap_update(
     st: &mut TapState,
     cfg: &RemapConfig,
@@ -888,55 +998,44 @@ fn tap_update(
 ) -> u64 {
     let shift_held = cfg.shift.is_some_and(|s| pressed(s, buttons, touch));
     let dur = Duration::from_millis(u64::from(if cfg.tap_ms == 0 { 60 } else { cfg.tap_ms }));
+    let (down, off) = rule_sources(cfg, buttons, touch);
+    let (fresh, off_fresh) = (down & !st.was, off & !st.off_was);
+    (st.was, st.off_was) = (down, off);
     let mut active = 0u64;
-    let mut now_down = 0u64;
-    let mut off_down = 0u64;
     for (i, r) in cfg.rules.iter().enumerate().take(64) {
         if !r.tap && !r.toggle {
             continue;
         }
-        let ctx_ok = r.ctx.matches(ctx);
         let bit = 1u64 << i;
+        let applies = r.ctx.matches(ctx) && r.shifted == shift_held;
         if r.toggle {
-            // Leaving the rule's context or shift layer (e.g. getting out of the car) drops the hold.
-            if !ctx_ok || r.shifted != shift_held {
+            if !applies || off_fresh & bit != 0 {
+                // Leaving the rule's context or shift layer (e.g. getting out of the car) drops the hold.
                 st.latched &= !bit;
-            } else {
-                let src_down = pressed(r.source, buttons, touch);
-                let off_is_down = r.off.is_some_and(|o| pressed(o, buttons, touch));
-                if src_down {
-                    now_down |= bit;
-                    if st.was & bit == 0 {
-                        st.latched ^= bit;
-                    }
-                }
-                if off_is_down {
-                    off_down |= bit;
-                    if st.off_was & bit == 0 {
-                        st.latched &= !bit;
-                    }
-                }
+            } else if fresh & bit != 0 {
+                st.latched ^= bit;
             }
-            if st.latched & bit != 0 {
-                active |= bit;
-            }
+            active |= st.latched & bit;
             continue;
         }
-        if ctx_ok && r.shifted == shift_held && pressed(r.source, buttons, touch) {
-            now_down |= 1u64 << i;
-            if st.was & (1u64 << i) == 0 {
-                st.until[i] = Some(now + dur);
-            }
+        if applies && fresh & bit != 0 {
+            st.until[i] = Some(now + dur);
         }
         if st.until[i].is_some_and(|u| now < u) {
-            active |= 1u64 << i;
+            active |= bit;
         } else {
             st.until[i] = None;
         }
     }
-    st.was = now_down;
-    st.off_was = off_down;
     active
+}
+
+/// `tap_update` while the settings overlay is open: presses are noticed but do
+/// nothing, pulses end, and latched toggles are kept for when it closes.
+fn tap_pause(st: &mut TapState, cfg: &RemapConfig, buttons: u32, touch: u32) -> u64 {
+    (st.was, st.off_was) = rule_sources(cfg, buttons, touch);
+    st.until = [None; 64];
+    st.latched
 }
 
 struct HapticState {
@@ -979,6 +1078,14 @@ pub fn rumble_levels(p: &Pulse) -> (u16, u16) {
     (if p.click { (v * 0.7) as u16 } else { 0 }, v as u16)
 }
 
+/// Whether a pulse should also (or instead) go to the rumble motors. SDL plays
+/// one rumble at a time, so each pulse cuts off the game's own: the constant
+/// slide ticks only do that when the ini asks for rumble, clicks also when the
+/// trackpad actuators can't be reached.
+pub fn wants_rumble(mode: u8, click: bool, pad_ok: bool) -> bool {
+    mode != 0 || (click && !pad_ok)
+}
+
 /// Pure core of the trackpad haptics. Returns the pulses to play when
 /// (a) a click source (`haptic_buttons`, default the trackpad clicks) was
 /// just pressed AND some rule in the current context gives it an action, or
@@ -1009,8 +1116,8 @@ fn haptic_update(
             });
             if has_action {
                 let side = match b {
-                    20 => 0,
-                    21 => 1,
+                    LEFT_PAD_CLICK => 0,
+                    RIGHT_PAD_CLICK => 1,
                     _ => 2,
                 };
                 out.push(Pulse { side, click: true, strength: cfg.haptic_click, ms: cfg.haptic_click_ms });
@@ -1043,7 +1150,8 @@ fn haptic_update(
 /// the pad's click bit lets go sooner (it can flicker); (2) mouse movement is
 /// frozen from the press until the finger has travelled `click_drag` of the pad,
 /// i.e. until it is a deliberate drag; (3) movement stays frozen `click_settle_ms`
-/// after release, for the finger's lift-off wobble.
+/// after release, for the finger's lift-off wobble. (2) and (3) are only for clicks
+/// made with the pad that moves the mouse; firing with a grip must not stop the aim.
 struct ClickState {
     down_since: [Option<Instant>; 3],
     eff: u8,
@@ -1061,11 +1169,12 @@ impl ClickState {
 static CLICKS: Mutex<ClickState> = Mutex::new(ClickState::new());
 
 /// Returns the mouse buttons to hold and whether finger movement must be ignored right now.
+/// `pads` = touchpads that both move the mouse and hold a mouse button with their own click.
 fn click_step(
     st: &mut ClickState,
     cfg: &RemapConfig,
     want: u8,
-    mouse_pads: u32,
+    pads: u32,
     touch: u32,
     xy: &[(f32, f32); MAX_TOUCHPADS as usize],
     now: Instant,
@@ -1087,11 +1196,11 @@ fn click_step(
     }
     st.eff = eff;
     if eff != 0 && had == 0 {
-        st.drag_free = cfg.click_drag <= 0.0;
         st.settle_until = None;
         st.anchor = (0..MAX_TOUCHPADS as usize)
-            .find(|n| mouse_pads & (1 << n) != 0 && touch & (1 << n) != 0)
+            .find(|n| pads & (1 << n) != 0 && touch & (1 << n) != 0)
             .map(|n| (n, xy[n]));
+        st.drag_free = cfg.click_drag <= 0.0 || st.anchor.is_none();
     }
     if eff != 0 {
         if !st.drag_free && let Some((n, a)) = st.anchor {
@@ -1163,6 +1272,22 @@ pub fn mouse_step(g: GameCtx) {
         return;
     }
     let touch = SDL_TOUCH.load(Ordering::Acquire);
+    if crate::menu::is_open() {
+        // The overlay has the controller: let go of everything and forget the
+        // finger positions, so nothing jumps when it closes.
+        let buttons = SDL_BUTTONS.load(Ordering::Acquire);
+        let latched = tap_pause(&mut TAPS.lock().unwrap_or_else(|e| e.into_inner()), &cfg, buttons, touch);
+        TAP_ACTIVE.store(latched, Ordering::Release);
+        *CLICKS.lock().unwrap_or_else(|e| e.into_inner()) = ClickState::new();
+        *HAPTICS.lock().unwrap_or_else(|e| e.into_inner()) = HapticState::new();
+        MOUSE.lock().unwrap_or_else(|e| e.into_inner()).prev = [None; MAX_TOUCHPADS as usize];
+        send_mouse_buttons(0);
+        send_keys(0);
+        return;
+    }
+    let switched = TOUCH_SWITCHED.load(Ordering::Acquire);
+    forget_positions(&mut HAPTICS.lock().unwrap_or_else(|e| e.into_inner()).last, switched);
+    forget_positions(&mut MOUSE.lock().unwrap_or_else(|e| e.into_inner()).prev, switched);
     TAP_ACTIVE.store(
         tap_update(
             &mut TAPS.lock().unwrap_or_else(|e| e.into_inner()),
@@ -1195,7 +1320,7 @@ pub fn mouse_step(g: GameCtx) {
         &mut CLICKS.lock().unwrap_or_else(|e| e.into_inner()),
         &cfg,
         ev.target.mbuttons,
-        ev.mouse_pads,
+        ev.mouse_pads & ev.click_pads,
         touch,
         &xy,
         Instant::now(),
@@ -1355,7 +1480,7 @@ mod tests {
     use super::*;
 
     fn g(driving: bool, blocked: bool, radio: bool, wheel: bool) -> GameCtx {
-        GameCtx { driving, blocked, radio, wheel }
+        GameCtx { driving, blocked, radio, wheel, unknown: false }
     }
 
     const INI: &str = "\
@@ -1472,7 +1597,7 @@ nope.btn1 = A
         assert_eq!((b, lt, rt), (0, 0, 0));
         let (cfg, _) = parse("foot.btn16 = A+LT\nany.btn20 = NONE\n");
         *CONFIG.write().unwrap() = cfg;
-        publish_sdl(1 << 16, 0, [(0.5, 0.5); 8]);
+        publish_sdl(1 << 16, 0, [(0.5, 0.5); 8], 0);
         // A injected, real state of other buttons untouched.
         assert!(sdl_button(0, false, g(false, false, false, false)));
         assert!(!sdl_button(1, false, g(false, false, false, false)));
@@ -1486,22 +1611,31 @@ nope.btn1 = A
         // The XInput path sees the same rule.
         assert!(apply(&mut b, &mut lt, &mut rt, GameCtx::default()));
         assert_eq!((b, lt), (XI_A, 255));
+        // NONE hides the source on the XInput path as well, and that counts as a change.
+        let (none_cfg, _) = parse("foot.btn0 = NONE+Y\nany.btn4 = NONE\n");
+        *CONFIG.write().unwrap() = none_cfg;
+        publish_sdl(1, 0, [(0.5, 0.5); 8], 0);
+        let mut b = XI_A | XI_BACK | XI_B;
+        assert!(apply(&mut b, &mut lt, &mut rt, GameCtx::default()));
+        assert_eq!(b, XI_Y | XI_B);
+        publish_sdl(0, 0, [(0.5, 0.5); 8], 0);
+        assert!(!apply(&mut b, &mut lt, &mut rt, GameCtx::default()), "nothing left to hide or add");
         // A left-trackpad rule drives the left stick only inside the weapon wheel.
         let (stick_cfg, warns) = parse("wheel.touch0 = LSTICK\nfoot.btn1 = LSTICK\n");
         assert_eq!(warns.len(), 1, "{warns:?}"); // LSTICK needs a touch source
         *CONFIG.write().unwrap() = stick_cfg;
         let mut xy = [(0.5, 0.5); 8];
         xy[0] = (1.0, 0.5); // finger on the right edge, vertically centred
-        publish_sdl(0, 1, xy);
+        publish_sdl(0, 1, xy, 0);
         let wheel = g(false, true, false, true);
         assert_eq!(sdl_axis(0, 5, wheel), i16::MAX);
         assert_eq!(sdl_axis(1, 5, wheel), 0);
         assert_eq!(sdl_axis(2, 9, wheel), 9, "right stick untouched");
         assert_eq!(sdl_axis(0, 5, GameCtx::default()), 5, "real stick outside the wheel");
-        publish_sdl(0, 0, xy); // finger lifted
+        publish_sdl(0, 0, xy, 0); // finger lifted
         assert_eq!(sdl_axis(0, 5, wheel), 5);
         *CONFIG.write().unwrap() = RemapConfig::default();
-        publish_sdl(0, 0, [(0.5, 0.5); 8]);
+        publish_sdl(0, 0, [(0.5, 0.5); 8], 0);
     }
 
 
@@ -1710,6 +1844,107 @@ nope.btn1 = A
             assert_eq!(evaluate(&cfg, c, 1 << 16, 0).target.buttons, XI_A);
         }
         assert_eq!(evaluate(&cfg, Ctx::Menu, 1 << 16, 0).target.buttons, 0);
+    }
+
+    #[test]
+    fn a_grip_click_never_freezes_the_trackpad_mouse() {
+        let (cfg, _) = parse("any.touch1 = MOUSE\nany.btn16 = LMB\nany.btn21 = LMB\n");
+        let xy = [(0.5, 0.5); 8];
+        let t = Instant::now();
+        let step = |buttons: u32, touch: u32| {
+            let ev = evaluate_xy(&cfg, Ctx::Foot, buttons, touch, &xy);
+            let mut st = ClickState::new();
+            click_step(&mut st, &cfg, ev.target.mbuttons, ev.mouse_pads & ev.click_pads, touch, &xy, t)
+        };
+        assert_eq!(step(1 << 16, 1 << 1), (1, false), "grip, finger already on the pad");
+        assert_eq!(step(1 << 21, 1 << 1), (1, true), "the pad's own click is steadied");
+        // Grip pressed first, finger put down later: the pointer is free all along.
+        let mut st = ClickState::new();
+        assert_eq!(click_step(&mut st, &cfg, 1, 0, 0, &xy, t), (1, false));
+        assert_eq!(click_step(&mut st, &cfg, 1, 0, 1 << 1, &xy, t), (1, false));
+    }
+
+    #[test]
+    fn a_button_held_across_a_context_or_shift_change_is_not_a_press() {
+        let (cfg, _) = parse("shift = btn19\nfoot.btn16 = Y\ndriving.btn16 = toggle:RT\ndriving.btn17 = tap:A\nshift+driving.btn18 = toggle:B\n");
+        let t = Instant::now();
+        let run = |st: &mut TapState, ctx, b| tap_update(st, &cfg, ctx, b, 0, t);
+        let (g16, g17, g18, shift) = (1u32 << 16, 1u32 << 17, 1u32 << 18, 1u32 << 19);
+        let mut st = TapState::new();
+        assert_eq!(run(&mut st, Ctx::Foot, g16 | g17), 0);
+        assert_eq!(run(&mut st, Ctx::Driving, g16 | g17), 0, "held while getting in");
+        assert_eq!(run(&mut st, Ctx::Driving, 0), 0);
+        assert_eq!(run(&mut st, Ctx::Driving, g16), 1 << 1, "a real press still works");
+        let mut st = TapState::new();
+        assert_eq!(run(&mut st, Ctx::Driving, g18), 0);
+        assert_eq!(run(&mut st, Ctx::Driving, g18 | shift), 0, "shift pressed second");
+        // After a reload, buttons already down need a release first.
+        let mut st = TapState::all_down();
+        assert_eq!(run(&mut st, Ctx::Driving, g16), 0);
+        assert_eq!(run(&mut st, Ctx::Driving, 0), 0);
+        assert_eq!(run(&mut st, Ctx::Driving, g16), 1 << 1);
+    }
+
+    #[test]
+    fn the_overlay_pauses_rules_but_keeps_latches_and_hidden_buttons() {
+        let (cfg, _) = parse("any.btn16 = toggle:RT\nany.btn17 = toggle:A\nany.btn20 = NONE+LMB\n");
+        let t = Instant::now();
+        let mut st = TapState::new();
+        assert_eq!(tap_update(&mut st, &cfg, Ctx::Foot, 1 << 16, 0, t), 1);
+        assert_eq!(tap_pause(&mut st, &cfg, 1 << 17, 0), 1, "presses do nothing");
+        assert_eq!(tap_update(&mut st, &cfg, Ctx::Foot, 1 << 17, 0, t), 1, "nor when it closes with the button held");
+        let ev = evaluate(&cfg, Ctx::Foot, 1 << 20, 0).hidden_only();
+        assert_eq!((ev.target, ev.suppress_sdl), (Target::default(), 1 << 20));
+    }
+
+    #[test]
+    fn unknown_game_state_applies_only_any_rules() {
+        let (cfg, _) = parse("foot.btn16 = X\nfoot+driving+radio+wheel+menu.btn16 = Y\nany.btn16 = A\n");
+        assert_eq!(evaluate(&cfg, context(GameCtx::UNKNOWN), 1 << 16, 0).target.buttons, XI_A);
+        for bits in 0..32 {
+            assert_eq!(GameCtx::from_bits(bits).to_bits(), bits);
+        }
+        assert_eq!(GameCtx::from_bits(GameCtx::UNKNOWN.to_bits()), GameCtx::UNKNOWN);
+    }
+
+    #[test]
+    fn switching_fingers_is_not_movement() {
+        let mut filter = FilterState { pos: [None; 8], last: None };
+        let mut mouse = MouseState { prev: [None; 8], frac: (0.0, 0.0) };
+        let t0 = Instant::now();
+        let mut raw = [(0.5, 0.5); 8];
+        raw[0] = (0.2, 0.5);
+        let xy = filter_touch(&mut filter, 15.0, 0.003, 1, raw, t0);
+        assert_eq!(mouse_delta(&mut mouse, MouseCfg::default(), 1, 1, &xy), (0, 0));
+        raw[0] = (0.8, 0.5); // the first finger lifted, the other one is reported now
+        for i in 1..20u64 {
+            let switched = u32::from(i == 1);
+            forget_positions(&mut filter.pos, switched);
+            forget_positions(&mut mouse.prev, switched);
+            let xy = filter_touch(&mut filter, 15.0, 0.003, 1, raw, t0 + Duration::from_millis(4 * i));
+            assert_eq!(mouse_delta(&mut mouse, MouseCfg::default(), 1, 1, &xy), (0, 0));
+        }
+    }
+
+    #[test]
+    fn slide_ticks_use_rumble_only_when_asked() {
+        assert!(!wants_rumble(0, false, false));
+        assert!(wants_rumble(0, true, false));
+        assert!(!wants_rumble(0, true, true));
+        assert!(wants_rumble(1, false, false) && wants_rumble(2, false, true));
+    }
+
+    #[test]
+    fn rules_file_survives_ansi_bom_and_missing_but_reports_other_errors() {
+        let dir = std::env::temp_dir().join(format!("gyroaim-remap-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("GyroRemap.ini");
+        assert_eq!(read_rules(&file).unwrap(), "");
+        std::fs::write(&file, b"\xef\xbb\xbfany.btn16 = A # caf\xe9\r\n").unwrap();
+        let (cfg, warns) = parse(&read_rules(&file).unwrap());
+        assert_eq!((cfg.len(), warns.len()), (1, 0));
+        assert!(read_rules(&dir).is_err(), "a directory can't be read as a file");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

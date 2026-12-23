@@ -19,7 +19,7 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Mutex, Once, PoisonError};
 use std::time::{Duration, Instant};
 
-const VALVE_VID: u16 = 0x28de;
+pub const VALVE_VID: u16 = 0x28de;
 /// Steam Controller (2026) over USB cable and over the wireless puck.
 const PID_USB: u16 = 0x1302;
 const PID_PUCK: u16 = 0x1304;
@@ -50,7 +50,14 @@ struct Msg {
 
 static TX: Mutex<Option<Sender<Msg>>> = Mutex::new(None);
 static WORKING: AtomicBool = AtomicBool::new(false);
+/// Set when a Valve controller (re)connects: handles opened before that may be dead.
+static REOPEN: AtomicBool = AtomicBool::new(false);
 static START: Once = Once::new();
+
+/// Makes the worker open the controller's HID interfaces afresh before its next pulse.
+pub fn controller_connected() {
+    REOPEN.store(true, Ordering::Release);
+}
 
 /// Whether the last write to a controller succeeded; callers fall back to rumble while false.
 pub fn working() -> bool {
@@ -159,33 +166,48 @@ fn open_all(api: &HidApi) -> Vec<Handle> {
     out
 }
 
+fn close_all(api: &HidApi, handles: &mut Vec<Handle>) {
+    for h in handles.drain(..) {
+        unsafe { (api.close)(h.dev) };
+    }
+}
+
 fn worker(rx: Receiver<Msg>) {
     let Some(api) = load_api() else {
         tracing::warn!("GyroAim trackpad haptics unavailable: SDL3 hidapi exports not found; using rumble");
         return;
     };
     let mut handles: Vec<Handle> = Vec::new();
-    let mut last_open = Instant::now() - Duration::from_secs(60);
-    let mut last_tick = Instant::now() - Duration::from_secs(1);
+    let mut last_open: Option<Instant> = None;
+    let mut last_tick: Option<Instant> = None;
+    let mut last_list = String::new();
     let mut reported_ok = false;
     let mut reported_fail = false;
     while let Ok(msg) = rx.recv() {
         // Ticks can pile up faster than the pad can play them; keep the newest every 15 ms.
         if !msg.click {
-            if last_tick.elapsed() < Duration::from_millis(15) {
+            if last_tick.is_some_and(|t| t.elapsed() < Duration::from_millis(15)) {
                 continue;
             }
-            last_tick = Instant::now();
+            last_tick = Some(Instant::now());
         }
-        if handles.is_empty() && last_open.elapsed() >= Duration::from_secs(5) {
-            last_open = Instant::now();
+        if REOPEN.swap(false, Ordering::AcqRel) {
+            close_all(&api, &mut handles);
+            last_open = None;
+        }
+        if handles.is_empty() && last_open.is_none_or(|t| t.elapsed() >= Duration::from_secs(5)) {
+            last_open = Some(Instant::now());
             handles = open_all(&api);
             if handles.is_empty() && !reported_fail {
                 reported_fail = true;
                 tracing::warn!("GyroAim trackpad haptics: no Steam Controller (28de:1302 / 1304) HID interface could be opened; using rumble");
             } else if !handles.is_empty() {
                 let list: Vec<String> = handles.iter().map(|h| format!("{:04x}/if{}", h.pid, h.interface)).collect();
-                tracing::info!(interfaces = %list.join(", "), "GyroAim trackpad haptics: opened controller HID interfaces");
+                let list = list.join(", ");
+                if list != last_list {
+                    tracing::info!(interfaces = %list, "GyroAim trackpad haptics: opened controller HID interfaces");
+                    last_list = list;
+                }
             }
         }
         let mut wrote = false;
@@ -204,10 +226,12 @@ fn worker(rx: Receiver<Msg>) {
             reported_fail = true;
             tracing::warn!("GyroAim trackpad haptics: writing the haptic report failed on every interface; using rumble");
         }
+        if !wrote {
+            // Unplugged, most likely: drop the dead handles so the retry above opens new ones.
+            close_all(&api, &mut handles);
+        }
     }
-    for h in handles {
-        unsafe { (api.close)(h.dev) };
-    }
+    close_all(&api, &mut handles);
 }
 
 #[cfg(test)]

@@ -164,6 +164,7 @@ pub fn start() {
             let mut pads: Vec<SdlPad> = Vec::new();
             let mut last_scan = Instant::now() - Duration::from_secs(5);
             let mut last_rev = config::revision();
+            let mut last_finger = [None; remap::MAX_TOUCHPADS as usize];
             loop {
                 let rev = config::revision();
                 if rev != last_rev {
@@ -180,14 +181,18 @@ pub fn start() {
                 let now = Instant::now();
                 let (mut all_buttons, mut all_touch) = (0u32, 0u32);
                 let mut all_xy = [(0.5f32, 0.5f32); remap::MAX_TOUCHPADS as usize];
+                // Which pad's which finger each position in `all_xy` belongs to.
+                let mut all_finger = [None; remap::MAX_TOUCHPADS as usize];
+                let ctx = crate::gyro::game_ctx();
                 for pad in &mut pads {
                     // Raw buttons + touchpad contact for the remap layer (and probe log).
-                    let (buttons, touch, xy) = read_extras(&api, pad);
+                    let (buttons, touch, xy, finger) = read_extras(&api, pad);
                     all_buttons |= buttons;
                     all_touch |= touch;
                     for (i, p) in xy.iter().enumerate() {
                         if touch & (1 << i) != 0 {
                             all_xy[i] = *p;
+                            all_finger[i] = Some((pad.id, finger[i]));
                         }
                     }
                     if buttons != pad.last_buttons || touch != pad.last_touch {
@@ -210,8 +215,12 @@ pub fn start() {
                     } else {
                         None
                     };
-                    let l2 = (unsafe { (api.get_axis)(pad.handle, SDL_GAMEPAD_AXIS_LEFT_TRIGGER) }.max(0) as f32 / 32767.0).clamp(0.0, 1.0);
+                    // Gyro activation follows the aim / R3 the game sees, remaps included.
+                    let l2 = unsafe { (api.get_axis)(pad.handle, SDL_GAMEPAD_AXIS_LEFT_TRIGGER) };
+                    let l2 = remap::sdl_axis(SDL_GAMEPAD_AXIS_LEFT_TRIGGER, l2, ctx);
+                    let l2 = (l2.max(0) as f32 / 32767.0).clamp(0.0, 1.0);
                     let r3 = unsafe { (api.get_button)(pad.handle, SDL_GAMEPAD_BUTTON_RIGHT_STICK) };
+                    let r3 = remap::sdl_button(SDL_GAMEPAD_BUTTON_RIGHT_STICK, r3, ctx);
                     let menu = SDL_MENU_BUTTONS
                         .iter()
                         .filter(|(b, _)| unsafe { (api.get_button)(pad.handle, *b) })
@@ -220,14 +229,21 @@ pub fn start() {
                     let motion = pad.tracker.sample_sdl_ts(gyro_rad, accel, 0, l2, r3, now);
                     Motion::record(&mut SDL_MOTION.lock().unwrap_or_else(PoisonError::into_inner), motion);
                 }
-                remap::publish_sdl(all_buttons, all_touch, all_xy);
+                let mut switched = 0u32;
+                for (i, (was, is)) in last_finger.iter().zip(&all_finger).enumerate() {
+                    if was.is_some() && is.is_some() && was != is {
+                        switched |= 1 << i;
+                    }
+                }
+                last_finger = all_finger;
+                remap::publish_sdl(all_buttons, all_touch, all_xy, switched);
                 remap::mouse_step(crate::gyro::game_ctx());
                 for pulse in remap::take_haptic() {
                     let mode = remap::haptic_mode();
                     // 0 = trackpad actuators (rumble if they are not reachable), 1 = rumble, 2 = both.
                     let sent_pad = mode != 1 && crate::trackpad_haptics::send(pulse.side, pulse.click, pulse.strength);
-                    let use_rumble = mode == 1 || mode == 2 || !sent_pad || !crate::trackpad_haptics::working();
-                    if use_rumble && let Some(rumble) = api.rumble {
+                    let pad_ok = sent_pad && crate::trackpad_haptics::working();
+                    if remap::wants_rumble(mode, pulse.click, pad_ok) && let Some(rumble) = api.rumble {
                         let (low, high) = remap::rumble_levels(&pulse);
                         for pad in pads.iter().filter(|p| p.touchpads > 0) {
                             unsafe { rumble(pad.handle, low, high, pulse.ms) };
@@ -249,8 +265,11 @@ pub fn take_gyro() -> [f32; 2] {
         .unwrap_or([0.0; 2])
 }
 
+/// Buttons, touched pads, and each pad's finger position and finger index.
+type Extras = (u32, u32, [(f32, f32); remap::MAX_TOUCHPADS as usize], [i32; remap::MAX_TOUCHPADS as usize]);
+
 /// Reads every SDL button bit plus per-touchpad finger contact for one pad.
-fn read_extras(api: &SdlApi, pad: &SdlPad) -> (u32, u32, [(f32, f32); remap::MAX_TOUCHPADS as usize]) {
+fn read_extras(api: &SdlApi, pad: &SdlPad) -> Extras {
     let mut buttons = 0u32;
     for b in 0..SDL_BUTTON_SCAN {
         if unsafe { (api.get_button)(pad.handle, b) } {
@@ -259,6 +278,7 @@ fn read_extras(api: &SdlApi, pad: &SdlPad) -> (u32, u32, [(f32, f32); remap::MAX
     }
     let mut touch = 0u32;
     let mut xy = [(0.5f32, 0.5f32); remap::MAX_TOUCHPADS as usize];
+    let mut finger = [0i32; remap::MAX_TOUCHPADS as usize];
     if let (Some(num_fingers), Some(get_finger)) = (api.num_fingers, api.get_finger) {
         for tp in 0..pad.touchpads.min(remap::MAX_TOUCHPADS as i32) {
             let fingers = unsafe { num_fingers(pad.handle, tp) };
@@ -267,12 +287,13 @@ fn read_extras(api: &SdlApi, pad: &SdlPad) -> (u32, u32, [(f32, f32); remap::MAX
                 if unsafe { get_finger(pad.handle, tp, f, &mut down, &mut x, &mut y, &mut p) } && down {
                     touch |= 1 << tp;
                     xy[tp as usize] = (x, y);
+                    finger[tp as usize] = f;
                     break;
                 }
             }
         }
     }
-    (buttons, touch, xy)
+    (buttons, touch, xy, finger)
 }
 
 fn rescan(api: &SdlApi, pads: &mut Vec<SdlPad>) {
@@ -335,6 +356,9 @@ fn rescan(api: &SdlApi, pads: &mut Vec<SdlPad>) {
             has_accel,
             "GyroAim enabled SDL3 gyro sensor"
         );
+        if vendor == crate::trackpad_haptics::VALVE_VID {
+            crate::trackpad_haptics::controller_connected();
+        }
         pads.push(SdlPad {
             id,
             handle,
