@@ -1,6 +1,6 @@
 [package]
 name = "vodka-gyro-aim"
-version = "0.3.0"
+version = "0.3.1"
 edition = "2024"
 license = "GPL-3.0-or-later"
 description = "Standalone pure-Rust 6-DOF gyro aiming mod for VODKA (DualShock 4, DualSense, SDL3 motion pads)"
