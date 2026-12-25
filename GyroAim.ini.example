@@ -7,8 +7,11 @@ enabled = true
 
 # Hotkey to open the live settings menu (Shift+<key> reloads GyroAim.ini).
 # Accepts F1-F12, Insert, Home, End, PgUp, PgDn, ScrollLock, Pause, 0x.., or none.
-# On a controller, press RB + D-pad down (R1 + D-pad down on PlayStation pads).
+# On a controller, press View + D-pad down (Share/Create + D-pad down on PlayStation pads).
 menu_key = F4
+
+# Set to false to turn off the controller shortcut and open the menu with menu_key only.
+controller_shortcut = true
 
 # Check GitHub once per session for a newer GyroAim release (true / false).
 # When one is out, a notice pops up in-game and the settings menu shows it.

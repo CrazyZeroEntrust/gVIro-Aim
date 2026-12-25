@@ -85,8 +85,9 @@ fn init(module_raw: usize) {
     update::start();
     if !settings.enabled {
         tracing::info!(
-            "{NAME} started disabled (press {} or RB + D-pad down to enable live)",
-            config::format_vk(settings.menu_vk)
+            "{NAME} started disabled (press {}{} to enable live)",
+            config::format_vk(settings.menu_vk),
+            if settings.controller_shortcut { " or View + D-pad down" } else { "" }
         );
     }
 

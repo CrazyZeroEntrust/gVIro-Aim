@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! In-game live settings overlay.
 //!
-//! Open / close with `F4` (configurable) or **RB + D-pad down** on a
+//! Open / close with `F4` (configurable) or **View + D-pad down** on a
 //! controller; `Shift+F4` reloads `GyroAim.ini`. Every change applies
 //! immediately and saves to `GyroAim.ini`.
 //!
@@ -264,9 +264,9 @@ fn tick() {
         }
     }
 
-    // Controller: RB + D-pad down toggles; D-pad / A / B / Y drive the menu.
+    // Controller: View + D-pad down toggles; D-pad / A / B / Y drive the menu.
     let buttons = if game.is_some() { input::poll() } else { 0 };
-    let combo = buttons & input::MENU_COMBO == input::MENU_COMBO;
+    let combo = settings.controller_shortcut && buttons & input::MENU_COMBO == input::MENU_COMBO;
     let (pressed, repeated, quiet) = with_ui(|ui| {
         let (pressed, repeated) = ui.repeater.update(buttons, now);
         if combo && !ui.prev_combo {
@@ -274,7 +274,7 @@ fn tick() {
         }
         ui.prev_combo = combo;
         let quiet = ui.pad_quiet;
-        if ui.pad_quiet && buttons & !input::RB == 0 {
+        if ui.pad_quiet && buttons & !input::VIEW == 0 {
             ui.pad_quiet = false;
         }
         (pressed, repeated, quiet)
@@ -282,7 +282,7 @@ fn tick() {
     .unwrap_or_default();
     if combo && pressed & input::MENU_COMBO != 0 {
         set_open(!is_open());
-    } else if is_open() && !quiet && buttons & input::RB == 0 {
+    } else if is_open() && !quiet && buttons & input::VIEW == 0 {
         let nav = pressed | repeated;
         if nav & input::UP != 0 {
             move_selection(-1);
@@ -649,7 +649,8 @@ unsafe fn paint_menu(p: &Painter, rc: RECT) {
             bottom: footer_top + (n + 1) * half,
         };
         p.text(&format!("Keys   ↑↓ select   ←→ change   R reload   Esc / {key} close"), line(0), RGB_DIM, DT_LEFT);
-        p.text("Pad    D-pad select / change   A change   B close   RB + ↓ toggle", line(1), RGB_DIM, DT_LEFT);
+        let toggle = if settings.controller_shortcut { "   View + ↓ toggle" } else { "" };
+        p.text(&format!("Pad    D-pad select / change   A change   B close{toggle}"), line(1), RGB_DIM, DT_LEFT);
 
         SelectObject(p.hdc, old);
         DeleteObject(body);
@@ -669,9 +670,11 @@ unsafe fn paint_notice(p: &Painter, rc: RECT, text: &str) {
         let old = SelectObject(p.hdc, title_font);
         p.text(text, RECT { top: rc.top + p.s(6), bottom: mid, ..inner }, RGB_GOOD, DT_LEFT);
         SelectObject(p.hdc, small);
-        let key = config::format_vk(config::current().menu_vk);
+        let settings = config::current();
+        let key = config::format_vk(settings.menu_vk);
+        let pad = if settings.controller_shortcut { " or View + D-pad down" } else { "" };
         p.text(
-            &format!("Open GyroAim with {key} or RB + D-pad down, then press U / Y for the download page"),
+            &format!("Open GyroAim with {key}{pad}, then press U / Y for the download page"),
             RECT { top: mid, bottom: rc.bottom - p.s(6), ..inner },
             RGB_DIM,
             DT_LEFT,

@@ -21,8 +21,8 @@ pub const Y: u32 = 1 << 7;
 pub const VIEW: u32 = 1 << 8;
 pub const RB: u32 = 1 << 9;
 
-/// Shortcut that toggles the menu from a controller (RB + D-pad down).
-pub const MENU_COMBO: u32 = RB | DOWN;
+/// Shortcut that toggles the menu from a controller (View + D-pad down).
+pub const MENU_COMBO: u32 = VIEW | DOWN;
 
 const STALE: Duration = Duration::from_millis(250);
 
@@ -179,13 +179,13 @@ mod tests {
 
     #[test]
     fn maps_sony_and_xinput_to_the_same_buttons() {
-        // R1 + D-pad down on a DualSense / DS4.
-        assert_eq!(from_sony(0x04, 0x02), MENU_COMBO);
+        // Share/Create + D-pad down on a DualSense / DS4.
+        assert_eq!(from_sony(0x04, 0x10), MENU_COMBO);
         assert_eq!(from_sony(0x18, 0x10), X | VIEW);
         assert_eq!(from_sony(0x08, 0x00), 0);
         assert_eq!(from_sony(0x25, 0x00), A | DOWN | LEFT);
-        // RB + D-pad down on an Xbox pad.
-        assert_eq!(from_xinput(0x0200 | 0x0002), MENU_COMBO);
+        // View + D-pad down on an Xbox pad.
+        assert_eq!(from_xinput(0x0020 | 0x0002), MENU_COMBO);
     }
 
     #[test]

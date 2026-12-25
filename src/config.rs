@@ -188,6 +188,8 @@ pub struct Settings {
     pub steering_lock_deg: f32,
     /// Virtual-key code to toggle the live settings menu (`None` = disabled). Default: `VK_F4` (`0x73`).
     pub menu_vk: Option<u32>,
+    /// Whether View + D-pad down on a controller toggles the menu.
+    pub controller_shortcut: bool,
     /// Check GitHub once per session for a newer GyroAim release.
     pub check_updates: bool,
 }
@@ -299,6 +301,7 @@ impl Default for Settings {
             steering_deadzone_deg: DEFAULT_STEERING_DEADZONE_DEG,
             steering_lock_deg: DEFAULT_STEERING_LOCK_DEG,
             menu_vk: Some(DEFAULT_MENU_VK),
+            controller_shortcut: true,
             check_updates: true,
         }
     }
@@ -342,7 +345,7 @@ impl Settings {
             enabled, gain_x, gain_y, smoothing_ms, tightening_dps, deadzone_dps, accel_max,
             accel_min_dps, accel_max_dps, activation, space, driving, auto_calibrate, touch_gate,
             steering, steering_sensitivity, steering_deadzone_deg, steering_lock_deg, menu_vk,
-            check_updates,
+            controller_shortcut, check_updates,
         );
 
         let values = out.ini_values();
@@ -380,6 +383,7 @@ impl Settings {
         vec![
             ("enabled", self.enabled.to_string()),
             ("menu_key", format_vk(self.menu_vk)),
+            ("controller_shortcut", self.controller_shortcut.to_string()),
             ("check_updates", self.check_updates.to_string()),
             ("sensitivity_x", ((self.gain_x * 100.0).round() as i32).to_string()),
             ("sensitivity_y", ((self.gain_y.abs() * 100.0).round() as i32).to_string()),
@@ -457,6 +461,7 @@ impl Settings {
         let menu_vk = get("menu_key", "LARP_DS_GYRO_MENU_KEY")
             .map(|v| parse_vk(&v))
             .unwrap_or(Some(DEFAULT_MENU_VK));
+        let controller_shortcut = get_bool("controller_shortcut", "LARP_DS_GYRO_PAD_SHORTCUT", true);
         let check_updates = get_bool("check_updates", "LARP_DS_GYRO_UPDATES", true);
 
         Self {
@@ -479,6 +484,7 @@ impl Settings {
             steering_deadzone_deg,
             steering_lock_deg,
             menu_vk,
+            controller_shortcut,
             check_updates,
         }
     }
@@ -576,6 +582,14 @@ mod tests {
         assert_eq!(s.deadzone_dps, 0.8);
         assert_eq!(s.accel_max, 2.0);
         assert!(!s.auto_calibrate);
+    }
+
+    #[test]
+    fn controller_shortcut_can_be_disabled_and_stays_disabled() {
+        let s = Settings::parse_with_env("controller_shortcut = false", |_| None);
+        assert!(!s.controller_shortcut);
+        let saved = s.render_ini(DEFAULT_INI, |_| None);
+        assert!(!Settings::parse_with_env(&saved, |_| None).controller_shortcut);
     }
 
     #[test]
